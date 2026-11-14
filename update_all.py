@@ -46,23 +46,26 @@ def main():
     print("\n[2/5] Updating News Sentiment...")
     subprocess.run([sys.executable, "-X", "utf8", "bulk_news_fetch.py"], env=env)
 
-    print("\n[2.1/5] Scoring News Headlines with FinBERT (Batch)...")
+    print("\n[2.1/5] Scoring News Headlines with Institutional FinBERT (Batch)...")
     try:
         subprocess.run([sys.executable, "-X", "utf8", "core/finbert_batch.py"], env=env, timeout=300)
     except Exception as e:
         print(f"  [WARN] FinBERT batch scoring step skipped: {e}")
 
-    print("\n[2.2/5] Applying Market Feedback Labels & Retraining Sentiment Model...")
+    print("\n[2.2/5] Running Institutional 5-Pillar Event Alpha Engine (AMV, Graph, ABSA, Forensic)...")
+    try:
+        subprocess.run([sys.executable, "-X", "utf8", "tests/run_institutional_sentiment_backtest.py"], env=env, timeout=180)
+    except Exception as e:
+        print(f"  [WARN] Institutional Event Engine calibration skipped: {e}")
+
+    print("\n[2.3/5] Applying Market Feedback Labels & Retraining Sentiment Model...")
     try:
         subprocess.run([sys.executable, "-X", "utf8", "core/market_feedback.py"], env=env, timeout=300)
     except Exception as e:
         print(f"  [WARN] Market feedback step skipped: {e}")
 
-    print("\n[3/7] Updating Bulk/Block Deals via nselib...")
+    print("\n[3/7] Updating Bulk & Block Deals (Unified Ingestion & Smart Money Analytics)...")
     subprocess.run([sys.executable, "-X", "utf8", "scrape_deals.py", "--days", "30"], env=env)
-    
-    print("\n[3.5/7] Processing Bulk Deals into Net Flows...")
-    subprocess.run([sys.executable, "-X", "utf8", "process_bulk_deals.py"], env=env)
 
     print("\n[4/7] Updating Option Chain Open Interest (Bhavcopy)...")
     subprocess.run([sys.executable, "-X", "utf8", "download_bhavcopy.py", "--incremental"], env=env)

@@ -39,6 +39,7 @@ from typing import Optional, Tuple, List
 import requests
 import pandas as pd
 import numpy as np
+from core.derivatives_alpha_engine import compute_institutional_derivatives_metrics
 
 # ─── Paths ─────────────────────────────────────────────────────────────────────
 BASE_DIR      = os.path.dirname(os.path.abspath(__file__))
@@ -637,20 +638,33 @@ def save_to_db(conn: sqlite3.Connection, df: pd.DataFrame,
 
     rows_saved = 0
     if not opt_df.empty:
-        # Filter out deep OTM strikes: keep ATM +/- 5 strikes and max OI walls
+        # Filter out deep OTM strikes: keep ATM +/- 10 strikes and max OI walls
+        # Filter out completely dead strikes (oi=0 and volume=0)
+        opt_df = opt_df[(opt_df["oi"] > 0) | (opt_df["volume"] > 0)].copy()
+
         keep_indices = []
         for (sym, exp), grp in opt_df.groupby(["symbol", "expiry_date"]):
             strikes = np.sort(grp["strike"].unique())
-            if len(strikes) <= 15:
+            if len(strikes) <= 25:
                 keep_indices.extend(grp.index.tolist())
                 continue
             pe_strikes = grp[grp["option_type"] == "PE"]
             ce_strikes = grp[grp["option_type"] == "CE"]
             pe_wall = pe_strikes.sort_values("oi", ascending=False)["strike"].iloc[0] if not pe_strikes.empty else strikes[0]
             ce_wall = ce_strikes.sort_values("oi", ascending=False)["strike"].iloc[0] if not ce_strikes.empty else strikes[-1]
-            med_strike = np.median(strikes)
-            atm_idx = np.argmin(np.abs(strikes - med_strike))
-            retained_strikes = set(strikes[max(0, atm_idx - 5) : min(len(strikes), atm_idx + 6)])
+            
+            # Fetch real spot price from daily_prices if available
+            spot = 0.0
+            try:
+                sp_row = conn.execute("SELECT close FROM daily_prices WHERE symbol=? AND trade_date=?", (sym, trade_date)).fetchone()
+                if sp_row and sp_row[0]:
+                    spot = float(sp_row[0])
+            except Exception:
+                pass
+
+            ref_price = spot if spot > 0 else np.median(strikes)
+            atm_idx = np.argmin(np.abs(strikes - ref_price))
+            retained_strikes = set(strikes[max(0, atm_idx - 10) : min(len(strikes), atm_idx + 11)])
             retained_strikes.add(pe_wall)
             retained_strikes.add(ce_wall)
             matched = grp[grp["strike"].isin(retained_strikes)]
@@ -683,6 +697,9 @@ def save_to_db(conn: sqlite3.Connection, df: pd.DataFrame,
         rows_saved = len(records)
 
     # ── PCR + max pain per symbol × nearest expiry ───────────────────────────
+    # Slice futures contracts if present (instrument FUTSTK / FUTIDX or option_type XX)
+    fut_df = df[df.get("instrument", "").isin(["FUTSTK", "FUTIDX"]) | (df.get("option_type", "") == "XX")].copy() if not df.empty else None
+
     for symbol in opt_df["symbol"].unique():
         expiries = sorted(opt_df[opt_df["symbol"] == symbol]["expiry_date"].unique())
         near_exp = expiries[0] if expiries else None
@@ -690,28 +707,66 @@ def save_to_db(conn: sqlite3.Connection, df: pd.DataFrame,
             continue
         pcr_row = compute_pcr_maxpain(conn, opt_df, symbol, trade_date, near_exp)
         if pcr_row:
+            sym_chain = opt_df[(opt_df["symbol"] == symbol) & (opt_df["expiry_date"] == near_exp)]
+            sym_futs = fut_df[fut_df["symbol"] == symbol] if fut_df is not None and not fut_df.empty and "symbol" in fut_df.columns else None
+
+            # Look up previous day's max pain for velocity calculation
+            prev_mp = None
+            try:
+                prev_row = conn.execute(
+                    "SELECT max_pain FROM pcr_summary WHERE symbol=? AND trade_date < ? ORDER BY trade_date DESC LIMIT 1",
+                    (symbol, trade_date)
+                ).fetchone()
+                if prev_row and prev_row[0]:
+                    prev_mp = float(prev_row[0])
+            except Exception:
+                pass
+
+            # Compute Institutional Greeks & Factors (GEX, Gamma Regime, Basis, Roll Spread, Max Pain Drift)
+            inst_metrics = compute_institutional_derivatives_metrics(
+                chain_df=sym_chain,
+                spot_price=pcr_row["spot_price"],
+                trade_date_str=trade_date,
+                near_expiry_str=near_exp,
+                prev_max_pain=prev_mp,
+                futures_df=sym_futs
+            )
+
             conn.execute("""
                 INSERT INTO pcr_summary
                     (symbol, trade_date, expiry_date, total_ce_oi, total_pe_oi,
-                     pcr, max_pain, atm_strike, spot_price, local_pcr, iv_skew, atm_vol_oi_ratio, session)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'EOD')
+                     pcr, max_pain, atm_strike, spot_price, local_pcr, iv_skew, atm_vol_oi_ratio,
+                     net_gex, gamma_regime, futures_basis_pct, roll_spread_pct, max_pain_velocity, session)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?, ?,?,?,?,?, 'EOD')
                 ON CONFLICT(symbol, trade_date, expiry_date, session)
                 DO UPDATE SET
-                    total_ce_oi = excluded.total_ce_oi,
-                    total_pe_oi = excluded.total_pe_oi,
-                    pcr         = excluded.pcr,
-                    max_pain    = excluded.max_pain,
-                    local_pcr   = excluded.local_pcr,
-                    iv_skew     = excluded.iv_skew,
-                    atm_vol_oi_ratio = excluded.atm_vol_oi_ratio,
-                    fetched_at  = datetime('now','localtime')
+                    total_ce_oi       = excluded.total_ce_oi,
+                    total_pe_oi       = excluded.total_pe_oi,
+                    pcr               = excluded.pcr,
+                    max_pain          = excluded.max_pain,
+                    atm_strike        = excluded.atm_strike,
+                    spot_price        = excluded.spot_price,
+                    local_pcr         = excluded.local_pcr,
+                    iv_skew           = excluded.iv_skew,
+                    atm_vol_oi_ratio  = excluded.atm_vol_oi_ratio,
+                    net_gex           = excluded.net_gex,
+                    gamma_regime      = excluded.gamma_regime,
+                    futures_basis_pct = excluded.futures_basis_pct,
+                    roll_spread_pct   = excluded.roll_spread_pct,
+                    max_pain_velocity = excluded.max_pain_velocity,
+                    fetched_at        = datetime('now','localtime')
             """, (
                 pcr_row["symbol"], pcr_row["trade_date"], pcr_row["expiry_date"],
                 pcr_row["total_ce_oi"], pcr_row["total_pe_oi"], pcr_row["pcr"],
                 pcr_row["max_pain"], pcr_row["atm_strike"], pcr_row["spot_price"],
                 pcr_row.get("local_pcr", 0.0),
                 pcr_row.get("iv_skew", 0.0),
-                pcr_row.get("atm_vol_oi_ratio", 0.0)
+                pcr_row.get("atm_vol_oi_ratio", 0.0),
+                inst_metrics.get("net_gex", 0.0),
+                inst_metrics.get("gamma_regime", "NEUTRAL"),
+                inst_metrics.get("futures_basis_pct", 0.0),
+                inst_metrics.get("roll_spread_pct", 0.0),
+                inst_metrics.get("max_pain_velocity", 0.0)
             ))
 
     conn.commit()

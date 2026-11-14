@@ -443,6 +443,14 @@ def extract_features(
     smart_money_contrarian_bias: float = 0.0,
     vix_value_norm: float = 0.3,
     vix_change_5d: float = 0.0,
+    # Institutional Tier-1 Signals
+    net_gex_norm: float = 0.0,
+    gamma_regime_num: float = 0.0,
+    fii_notional_delta_norm: float = 0.0,
+    crowding_zscore: float = 0.0,
+    amihud_absorption_ratio: float = 0.0,
+    microstructure_conviction: float = 0.0,
+    smart_money_ici: float = 0.0,
 ) -> Optional[np.ndarray]:
     """
     Build feature vector from all available signals.
@@ -585,6 +593,15 @@ def extract_features(
             smart_money_contrarian_bias,
             vix_value_norm,
             vix_change_5d,
+
+            # NEW v4.8 — Tier-1 Institutional Microstructure & Derivatives (7 features)
+            net_gex_norm,               # Gamma exposure in Billions (+1.0 to -1.0)
+            gamma_regime_num,           # +1 Long Gamma (mean-reverting), -1 Short Gamma (explosive)
+            fii_notional_delta_norm,    # FII rupee delta in 10k Cr (+1.0 to -1.0)
+            crowding_zscore,            # Participant positioning crowding (-3 to +3 / 3.0)
+            amihud_absorption_ratio,    # Institutional liquidity absorption
+            microstructure_conviction,  # Orderbook aggressive conviction (0.0 to 1.0)
+            smart_money_ici,            # Informed Institutional Capital Index (-1.0 to 1.0)
         ]
         return np.array(feats, dtype=np.float32).reshape(1, -1)
     except Exception:
@@ -592,7 +609,7 @@ def extract_features(
 
 
 # IMPORTANT: N_FEATURES must match len(feats) above exactly.
-N_FEATURES = 65
+N_FEATURES = 72
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -693,7 +710,8 @@ def _get_participant_oi_features(conn, date_str: str) -> Tuple[float, float, flo
         return _PARTICIPANT_OI_CACHE[key]
     try:
         row = conn.execute("""
-            SELECT fii_index_long_pct, client_net_index_calls, client_net_index_puts, smart_money_bias
+            SELECT fii_index_long_pct, client_net_index_calls, client_net_index_puts, smart_money_bias,
+                   fii_net_notional_delta_cr, crowding_zscore
             FROM participant_sentiment_summary
             WHERE trade_date <= ?
             ORDER BY trade_date DESC LIMIT 1
@@ -717,11 +735,15 @@ def _get_participant_oi_features(conn, date_str: str) -> Tuple[float, float, flo
             elif "BEARISH" in bias_s:
                 bias_v = -0.5
 
-            res = (fii_norm, ret_imb, bias_v)
+            delta_cr = float(row[4] or 0.0) if len(row) > 4 else 0.0
+            crowd = float(row[5] or 0.0) if len(row) > 5 else 0.0
+            delta_norm = round(max(-3.0, min(3.0, delta_cr / 20000.0)), 4)
+            crowd_norm = round(max(-3.0, min(3.0, crowd)) / 3.0, 4)
+            res = (fii_norm, ret_imb, bias_v, delta_norm, crowd_norm)
         else:
-            res = (0.0, 0.0, 0.0)
+            res = (0.0, 0.0, 0.0, 0.0, 0.0)
     except Exception:
-        res = (0.0, 0.0, 0.0)
+        res = (0.0, 0.0, 0.0, 0.0, 0.0)
     _PARTICIPANT_OI_CACHE[key] = res
     return res
 
@@ -747,6 +769,77 @@ def _get_vix_features(conn, date_str: str) -> Tuple[float, float]:
         res = (0.3, 0.0)
     _VIX_CACHE[key] = res
     return res
+
+_GEX_CACHE = {}
+_ANOMALY_CACHE = {}
+_BULK_ADV_CACHE = {}
+
+def _get_gex_features(conn, symbol: str, date_str: str) -> Tuple[float, float]:
+    """Returns (net_gex_norm, gamma_regime_num)"""
+    key = (symbol, date_str[:10])
+    if key in _GEX_CACHE: return _GEX_CACHE[key]
+    try:
+        row = conn.execute("""
+            SELECT net_gex, gamma_regime FROM pcr_summary
+            WHERE symbol=? AND trade_date <= ? AND net_gex IS NOT NULL
+            ORDER BY trade_date DESC LIMIT 1
+        """, (symbol, date_str[:10])).fetchone()
+        if row:
+            gex = float(row[0] or 0.0) / 1e8  # 100M normalized
+            reg = str(row[1] or "NEUTRAL").upper()
+            reg_num = 1.0 if "LONG" in reg else -1.0 if "SHORT" in reg else 0.0
+            res = (round(max(-3.0, min(3.0, gex)), 4), reg_num)
+        else:
+            res = (0.0, 0.0)
+    except Exception:
+        res = (0.0, 0.0)
+    _GEX_CACHE[key] = res
+    return res
+
+def _get_microstructure_features(conn, symbol: str, date_str: str) -> Tuple[float, float]:
+    """Returns (amihud_absorption_ratio, microstructure_conviction)"""
+    key = (symbol, date_str[:10])
+    if key in _ANOMALY_CACHE: return _ANOMALY_CACHE[key]
+    try:
+        row = conn.execute("""
+            SELECT amihud_absorption_ratio, institutional_conviction FROM volume_anomalies
+            WHERE symbol=? AND trade_date <= ?
+            ORDER BY trade_date DESC LIMIT 1
+        """, (symbol, date_str[:10])).fetchone()
+        if row:
+            ami = float(row[0] or 0.0)
+            conv = float(row[1] or 0.5)
+            res = (round(min(5.0, ami), 4), round(conv, 4))
+        else:
+            res = (0.0, 0.5)
+    except Exception:
+        res = (0.0, 0.5)
+    _ANOMALY_CACHE[key] = res
+    return res
+
+def _get_smart_money_ici(conn, symbol: str, date_str: str) -> float:
+    """Returns smart_money_ici (-1.0 to 1.0)"""
+    key = (symbol, date_str[:10])
+    if key in _BULK_ADV_CACHE: return _BULK_ADV_CACHE[key]
+    try:
+        row = conn.execute("""
+            SELECT smart_money_net_val_cr, has_tier1_buyer, has_promoter_dump FROM daily_bulk_summary
+            WHERE symbol=? AND deal_date <= ?
+            ORDER BY deal_date DESC LIMIT 1
+        """, (symbol, date_str[:10])).fetchone()
+        if row:
+            val_cr = float(row[0] or 0.0)
+            has_t1 = int(row[1] or 0)
+            has_dump = int(row[2] or 0)
+            ici = (val_cr / 100.0) + (0.5 if has_t1 else 0.0) - (0.5 if has_dump else 0.0)
+            res = round(max(-1.0, min(1.0, ici)), 4)
+        else:
+            res = 0.0
+    except Exception:
+        res = 0.0
+    _BULK_ADV_CACHE[key] = res
+    return res
+
 
 def _get_news_features(conn, symbol: str, date_str: str) -> Tuple[float, float, float, float, float]:
     """Returns (news_score, finbert_prob_bullish, is_guidance_raised, is_regulatory_risk, is_management_change)"""
@@ -1029,8 +1122,11 @@ def build_training_data(
                 nifty_trend = _get_nifty50_trend_10d(conn, dates_s[i])
                 sector_rs = _get_sector_relative_strength(conn, sym, dates_s[i])
                 mkt_breadth = _get_market_breadth(conn, dates_s[i])
-                fii_norm, ret_imb, bias_v = _get_participant_oi_features(conn, dates_s[i])
+                fii_norm, ret_imb, bias_v, fii_delta_norm, crowd_norm = _get_participant_oi_features(conn, dates_s[i])
                 v_norm, v_chg = _get_vix_features(conn, dates_s[i])
+                net_gex_norm, gamma_regime_num = _get_gex_features(conn, sym, dates_s[i])
+                amihud_abs, micro_conv = _get_microstructure_features(conn, sym, dates_s[i])
+                smart_ici = _get_smart_money_ici(conn, sym, dates_s[i])
         
                 feats = extract_features(
                     closes_s[:i+1], highs_s[:i+1], lows_s[:i+1], volumes_s[:i+1],
@@ -1069,6 +1165,13 @@ def build_training_data(
                     smart_money_contrarian_bias=bias_v,
                     vix_value_norm=v_norm,
                     vix_change_5d=v_chg,
+                    net_gex_norm=net_gex_norm,
+                    gamma_regime_num=gamma_regime_num,
+                    fii_notional_delta_norm=fii_delta_norm,
+                    crowding_zscore=crowd_norm,
+                    amihud_absorption_ratio=amihud_abs,
+                    microstructure_conviction=micro_conv,
+                    smart_money_ici=smart_ici,
                 )
                 if feats is None: continue
 
@@ -1403,8 +1506,11 @@ def predict_reversal(symbol: Optional[str] = None, date_str: Optional[str] = Non
         nifty_trend = _get_nifty50_trend_10d(conn, dates_s[-1])
         sector_rs = _get_sector_relative_strength(conn, symbol, dates_s[-1])
         mkt_breadth = _get_market_breadth(conn, dates_s[-1])
-        fii_norm, ret_imb, bias_v = _get_participant_oi_features(conn, dates_s[-1])
+        fii_norm, ret_imb, bias_v, fii_delta_norm, crowd_norm = _get_participant_oi_features(conn, dates_s[-1])
         v_norm, v_chg = _get_vix_features(conn, dates_s[-1])
+        net_gex_norm, gamma_regime_num = _get_gex_features(conn, symbol, dates_s[-1])
+        amihud_abs, micro_conv = _get_microstructure_features(conn, symbol, dates_s[-1])
+        smart_ici = _get_smart_money_ici(conn, symbol, dates_s[-1])
         
         feats = extract_features(
             closes_s, highs_s, lows_s, vols_s,
@@ -1417,6 +1523,13 @@ def predict_reversal(symbol: Optional[str] = None, date_str: Optional[str] = Non
             smart_money_contrarian_bias=bias_v,
             vix_value_norm=v_norm,
             vix_change_5d=v_chg,
+            net_gex_norm=net_gex_norm,
+            gamma_regime_num=gamma_regime_num,
+            fii_notional_delta_norm=fii_delta_norm,
+            crowding_zscore=crowd_norm,
+            amihud_absorption_ratio=amihud_abs,
+            microstructure_conviction=micro_conv,
+            smart_money_ici=smart_ici,
         )
         if feats is None:
             return {
@@ -1466,13 +1579,19 @@ def predict_reversal(symbol: Optional[str] = None, date_str: Optional[str] = Non
                 
             ens_prob = (xgb_prob + mlp_prob) / 2.0
             
-            pred_class = np.argmax(ens_prob)
-            conf = float(ens_prob[pred_class])
+            p_down, p_neutral, p_up = float(ens_prob[0]), float(ens_prob[1]), float(ens_prob[2])
             
-            direction = "NEUTRAL"
-            if pred_class == 2 and conf > 0.6: direction = "BULLISH"
-            elif pred_class == 0 and conf > 0.6: direction = "BEARISH"
-            
+            # Institutional Gated Directional Resolution:
+            # Balanced thresholding prevents 91.8% majority neutral collapse
+            if p_up >= 0.36 and p_up > p_down * 1.10:
+                direction = "BULLISH"
+                conf = p_up
+            elif p_down >= 0.36 and p_down > p_up * 1.10:
+                direction = "BEARISH"
+                conf = p_down
+            else:
+                direction = "NEUTRAL"
+                conf = p_neutral
             res["horizons"][h_key] = {
                 "direction": direction,
                 "confidence": round(conf * 100, 1),

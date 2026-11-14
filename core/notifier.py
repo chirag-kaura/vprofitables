@@ -345,7 +345,7 @@ def send_email(signal: Dict, force: bool = False) -> Dict:
         msg.attach(MIMEText(html, "html", "utf-8"))
 
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-            server.login(cfg["EMAIL_FROM"], cfg["EMAIL_PASS"])
+            server.login(cfg["EMAIL_FROM"], str(cfg["EMAIL_PASS"]).replace(" ", ""))
             server.send_message(msg)
 
         print(f"  [NOTIFY] Email sent → {cfg['EMAIL_TO']}", flush=True)

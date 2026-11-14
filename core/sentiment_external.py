@@ -171,8 +171,9 @@ def _score_text(text):
 
 def _clean(text):
     text = _html_mod.unescape(text or "")
-    text = re.sub(r"<[^>]+>"," ",text)
-    return re.sub(r"\s+"," ",text).strip()[:500]
+    text = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()[:500]
 
 def _label(s):
     if s>=0.35:  return "STRONGLY BULLISH"
@@ -574,15 +575,16 @@ def _fetch_article_body(url: str, timeout: int = 5) -> str:
         pass
     return ""
 
-# ── Fix 2: Additional Indian Financial News RSS Feeds ─────────────────────────
-def _fetch_indian_market_rss(company: str, symbol: str, n: int = 10) -> list:
+# ── Fix 2: Additional Indian Financial News RSS Feeds & GDELT 2.0 ──────────────
+def _fetch_indian_market_rss(company: str, symbol: str, n: int = 15) -> list:
     """
-    Fetches news from Economic Times, Moneycontrol, and Business Standard RSS feeds.
-    Filters by company name or symbol keyword match.
+    Fetches news from Economic Times, Moneycontrol, LiveMint, and Business Standard RSS feeds.
+    Matches company name, symbol or sectoral keywords.
     """
     feeds = [
-        ("Economic Times", "https://economictimes.indiatimes.com/markets/rss.cms"),
-        ("Moneycontrol", "https://www.moneycontrol.com/rss/MCtopnews.xml"),
+        ("Economic Times", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
+        ("LiveMint", "https://www.livemint.com/rss/companies"),
+        ("Moneycontrol", "https://www.moneycontrol.com/rss/business.xml"),
         ("Business Standard", "https://www.business-standard.com/rss/markets-106.rss"),
     ]
     out = []
@@ -592,7 +594,7 @@ def _fetch_indian_market_rss(company: str, symbol: str, n: int = 10) -> list:
 
     for source_name, rss_url in feeds:
         try:
-            req = Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
+            req = Request(rss_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
             with urlopen(req, timeout=5) as r:
                 raw = r.read().decode("utf-8", errors="replace")
             for ix in re.findall(r"<item>(.*?)</item>", raw, re.DOTALL)[:n]:
@@ -606,9 +608,10 @@ def _fetch_indian_market_rss(company: str, symbol: str, n: int = 10) -> list:
                     continue
                 
                 t_lower = t.lower()
-                # Check keyword relevance
-                if kw_c and kw_c not in t_lower and kw_s not in t_lower:
-                    continue
+                # If specific company/symbol provided, filter by relevance; else allow market news
+                if kw_c or kw_s:
+                    if kw_c and kw_c not in t_lower and kw_s not in t_lower:
+                        continue
                 
                 seen.add(t)
                 d = _clean(xm.group(1)) if xm else ""
@@ -621,10 +624,151 @@ def _fetch_indian_market_rss(company: str, symbol: str, n: int = 10) -> list:
                 
                 url = _clean(lm.group(1)) if lm else ""
                 hl = _make_hl(t, d[:160] if len(d) > 30 else "", url, source_name, p)
-                out.append(hl)
+                if hl:
+                    out.append(hl)
         except Exception:
             continue
 
+    return out[:n]
+
+
+async def _fetch_indian_market_rss_async(client, company: str, symbol: str, n: int = 15) -> list:
+    """Async variant for high-throughput batch fetching from Indian RSS feeds."""
+    feeds = [
+        ("Economic Times", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
+        ("LiveMint", "https://www.livemint.com/rss/companies"),
+        ("Moneycontrol", "https://www.moneycontrol.com/rss/business.xml"),
+        ("Business Standard", "https://www.business-standard.com/rss/markets-106.rss"),
+    ]
+    out = []
+    seen = set()
+    kw_c = company.lower() if company else ""
+    kw_s = symbol.lower() if symbol else ""
+
+    async def fetch_feed(source_name, rss_url):
+        items = []
+        try:
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            r = await client.get(rss_url, headers=headers, timeout=6.0)
+            if r.status_code == 200:
+                raw = r.text
+                for ix in re.findall(r"<item>(.*?)</item>", raw, re.DOTALL):
+                    tm = re.search(r"<title>(.*?)</title>", ix, re.DOTALL)
+                    lm = re.search(r"<link>(.*?)</link>", ix, re.DOTALL)
+                    dm = re.search(r"<pubDate>(.*?)</pubDate>", ix, re.DOTALL)
+                    xm = re.search(r"<description>(.*?)</description>", ix, re.DOTALL)
+                    t = _clean(tm.group(1)) if tm else ""
+                    if not t:
+                        continue
+                    t_lower = t.lower()
+                    if kw_c or kw_s:
+                        if kw_c and kw_c not in t_lower and kw_s not in t_lower:
+                            continue
+                    d = _clean(xm.group(1)) if xm else ""
+                    p = ""
+                    if dm:
+                        try:
+                            p = datetime.strptime(_clean(dm.group(1))[:25], "%a, %d %b %Y %H:%M:%S").strftime("%Y-%m-%d %H:%M")
+                        except Exception:
+                            pass
+                    url = _clean(lm.group(1)) if lm else ""
+                    items.append((t, d, url, source_name, p))
+                    if len(items) >= n:
+                        break
+        except Exception:
+            pass
+        return items
+
+    feed_results = await asyncio.gather(*(fetch_feed(s, u) for s, u in feeds), return_exceptions=True)
+    for res in feed_results:
+        if isinstance(res, Exception) or not res:
+            continue
+        for t, d, url, src, p in res:
+            if t in seen:
+                continue
+            seen.add(t)
+            hl = _make_hl(t, d[:160] if len(d) > 30 else "", url, src, p)
+            if hl:
+                out.append(hl)
+    return out[:n]
+
+
+async def _fetch_global_macro_rss_async(client, symbol: str, itype: str = "INDEX", n: int = 15) -> list:
+    """
+    Fetches targeted global macro financial news strictly for macro instruments:
+    - NIFTY50 / BANKNIFTY: Federal Reserve, US Dollar (DXY), Global Interest Rates, Inflation
+    - NIFTYIT: Nasdaq, Tech Earnings, Semiconductors, US Big Tech
+    - CRUDEOIL: Brent Crude, OPEC, Geopolitics, US Oil Inventories
+    - GOLD / SILVER: Bullion, US 10Y Yields, Federal Reserve policy
+    Excludes individual equities to prevent noise and storage bloat.
+    """
+    if itype not in ("INDEX", "COMMODITY"):
+        return []
+
+    feeds = [
+        ("CNBC Macro", "https://www.cnbc.com/id/100003114/device/rss/rss.html"),
+        ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_topstories"),
+        ("Investing.com Commodities", "https://www.investing.com/rss/news_11.rss")
+    ]
+
+    # Define high-alpha macro filters per instrument category
+    macro_filters = []
+    if symbol in ("NIFTY50", "^NSEI", "BANKNIFTY", "^NSEBANK"):
+        macro_filters = ["fed", "federal reserve", "rate cut", "rate hike", "powell", "inflation", "cpi", "yield", "treasury", "tariff", "global market", "recession", "central bank"]
+    elif symbol in ("NIFTYIT", "^CNXIT"):
+        macro_filters = ["nasdaq", "tech", "nvidia", "ai", "cloud", "semiconductor", "apple", "microsoft", "google", "meta"]
+    elif symbol == "CRUDEOIL":
+        macro_filters = ["crude", "oil", "brent", "wti", "opec", "energy", "petroleum", "gasoline", "middle east"]
+    elif symbol in ("GOLD", "SILVER"):
+        macro_filters = ["gold", "silver", "bullion", "precious metal", "dollar index", "dxy", "treasury yield"]
+    else:
+        macro_filters = ["inflation", "rates", "global market", "economy"]
+
+    out = []
+    seen = set()
+
+    async def fetch_one(src_name, url):
+        items = []
+        try:
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            r = await client.get(url, headers=headers, timeout=6.0)
+            if r.status_code == 200:
+                raw = r.text
+                for ix in re.findall(r"<item>(.*?)</item>", raw, re.DOTALL)[:20]:
+                    tm = re.search(r"<title>(.*?)</title>", ix, re.DOTALL)
+                    lm = re.search(r"<link>(.*?)</link>", ix, re.DOTALL)
+                    dm = re.search(r"<pubDate>(.*?)</pubDate>", ix, re.DOTALL)
+                    xm = re.search(r"<description>(.*?)</description>", ix, re.DOTALL)
+                    t = _clean(tm.group(1)) if tm else ""
+                    if not t:
+                        continue
+                    t_low = t.lower()
+                    if not any(mf in t_low for mf in macro_filters):
+                        continue
+                    d = _clean(xm.group(1)) if xm else ""
+                    p = ""
+                    if dm:
+                        try:
+                            p = datetime.strptime(_clean(dm.group(1))[:25], "%a, %d %b %Y %H:%M:%S").strftime("%Y-%m-%d %H:%M")
+                        except Exception:
+                            pass
+                    url_link = _clean(lm.group(1)) if lm else ""
+                    items.append((t, d, url_link, src_name, p))
+        except Exception:
+            pass
+        return items
+
+    results = await asyncio.gather(*(fetch_one(s, u) for s, u in feeds), return_exceptions=True)
+    for res in results:
+        if isinstance(res, Exception) or not res:
+            continue
+        for t, d, url_link, src, p in res:
+            if t in seen:
+                continue
+            seen.add(t)
+            hl = _make_hl(t, d[:160] if len(d) > 30 else "", url_link, src, p)
+            if hl:
+                out.append(hl)
     return out[:n]
 
 # ── Source 3: Analyst data ────────────────────────────────────────────────────
@@ -841,6 +985,102 @@ def _init_sentiment_cache_table():
 
 
 # ── Master function ───────────────────────────────────────────────────────────
+
+# -- Headline Intelligence & Quant Confluence Helpers --------------------------
+def _get_symbol_quant_context(symbol: str) -> dict:
+    """Calculates live technical & quant metrics for the symbol from daily_prices."""
+    try:
+        from core.scheduler import DB_PATH
+        import sqlite3
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        rows = conn.execute("""
+            SELECT close, change_pct, volume, high, low, open 
+            FROM daily_prices 
+            WHERE symbol=? AND close IS NOT NULL 
+            ORDER BY trade_date DESC LIMIT 30
+        """, (symbol.upper(),)).fetchall()
+        conn.close()
+        if rows and len(rows) >= 5:
+            closes = [float(r[0]) for r in rows]
+            latest = closes[0]
+            chg = float(rows[0][1] or 0.0)
+            avg20 = sum(closes[:20]) / min(len(closes), 20)
+            dist_20 = (latest - avg20) / avg20 * 100.0
+            high_range = max(float(r[3] or 0) for r in rows[:20])
+            low_range = min(float(r[4] or latest) for r in rows[:20])
+            return {
+                "cmp": latest,
+                "change_pct": chg,
+                "avg20": round(avg20, 2),
+                "dist_20": round(dist_20, 1),
+                "range_high": round(high_range, 2),
+                "range_low": round(low_range, 2)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _enrich_headline_intelligence(h: dict, symbol: str, name: str, quant_ctx: dict) -> dict:
+    """Enriches a headline with WHAT HAPPENED, WHY IT MATTERS, and VPROFITABLES QUANT CHECK."""
+    title = str(h.get("title") or "").strip()
+    snippet = str(h.get("snippet") or "").strip()
+    score = float(h.get("score") or 0.0)
+    text_lower = (title + " " + snippet).lower()
+
+    # 1. WHAT HAPPENED
+    if snippet and len(snippet) > 40:
+        what_happened = snippet.rstrip(".") + "."
+    else:
+        what_happened = f"{title}. Verified financial media reporting for {name} ({symbol})."
+
+    # 2. WHY IT MATTERS
+    if any(k in text_lower for k in ["profit", "revenue", "loss", "ebitda", "margin", "quarter", "q1", "q2", "q3", "q4", "result"]):
+        why_it_matters = f"Earnings and operational margin disclosures directly affect forward PE valuation multiples. Sustained margin shifts dictate institutional consensus revisions for {symbol}."
+    elif any(k in text_lower for k in ["crude", "oil", "fuel", "commodity", "steel", "coal", "copper", "iron ore", "raw material"]):
+        why_it_matters = f"Input commodity pricing shifts directly alter gross manufacturing margins and working capital cycles, creating immediate first-order cost catalysts for {symbol}."
+    elif any(k in text_lower for k in ["acquisition", "merger", "stake", "buyout", "order", "contract", "plant", "capacity"]):
+        why_it_matters = f"Capacity expansions and strategic order wins enhance {symbol}'s future revenue visibility and market share expansion trajectory."
+    elif any(k in text_lower for k in ["rating", "target", "upgrade", "downgrade", "analyst", "brokerage"]):
+        why_it_matters = f"Institutional target revisions signal shifts in desk positioning, impacting institutional block volume and structural support levels."
+    elif any(k in text_lower for k in ["sebi", "rbi", "penalty", "notice", "court", "tax", "gst", "fraud", "probe"]):
+        why_it_matters = f"Regulatory scrutiny triggers compliance uncertainty and temporary risk-off institutional trimming for {symbol}."
+    else:
+        if score >= 0.10:
+            why_it_matters = f"Constructive development bolstering near-term investor sentiment and providing relative strength support for {symbol}."
+        elif score <= -0.10:
+            why_it_matters = f"Adverse headline risk elevating cautious sentiment and driving defensive options hedging in {symbol}."
+        else:
+            why_it_matters = f"Informational market development with balanced immediate earnings impact for {symbol}; monitor volume confirmation."
+
+    # 3. VPROFITABLES QUANT CHECK
+    if quant_ctx and "cmp" in quant_ctx:
+        cmp = quant_ctx["cmp"]
+        dist = quant_ctx["dist_20"]
+        chg = quant_ctx["change_pct"]
+        avg20 = quant_ctx["avg20"]
+        is_bull_news = score >= 0.10
+        is_bear_news = score <= -0.10
+        price_above_20dma = dist >= 0
+
+        if is_bull_news and price_above_20dma:
+            quant_check = f"CONVERGENT BULLISH: {symbol} trades at Rs.{cmp} (+{dist}% above 20-DMA Rs.{avg20}). Price action confirms positive news impulse."
+        elif is_bear_news and not price_above_20dma:
+            quant_check = f"CONVERGENT BEARISH: {symbol} trades at Rs.{cmp} ({dist}% below 20-DMA Rs.{avg20}). Technical weakness aligns with negative headline."
+        elif is_bull_news and not price_above_20dma:
+            quant_check = f"DIVERGENCE WARNING: Positive news, BUT {symbol} remains below 20-DMA (Rs.{avg20}). Await breakout above Rs.{avg20} before aggressive long entry."
+        elif is_bear_news and price_above_20dma:
+            quant_check = f"DIVERGENCE WARNING: Negative headline, BUT {symbol} is holding firmly above 20-DMA (Rs.{avg20}). Avoid selling into strong technical support."
+        else:
+            quant_check = f"NEUTRAL / RANGEBOUND: {symbol} at Rs.{cmp} (Day {chg:+.2f}%) within 20-day band [Rs.{quant_ctx['range_low']} - Rs.{quant_ctx['range_high']}]. No breakout trigger."
+    else:
+        quant_check = f"Quant model tracking {symbol}. Price action currently balanced with market index."
+
+    h["what_happened"] = what_happened
+    h["why_it_matters"] = why_it_matters
+    h["quant_check"] = quant_check
+    return h
+
 def get_external_sentiment(symbol, yfinance_symbol, company_name="", instrument_type="EQUITY", force_refresh=False):
     """Fetch, time-decay-weight, score, save training data, return full result with SQLite caching."""
     import sqlite3, json
@@ -865,12 +1105,31 @@ def get_external_sentiment(symbol, yfinance_symbol, company_name="", instrument_
                 if cached_date == today_str:
                     cached_data = json.loads(row[0])
                     cached_data["source"] = "CACHE"
-                    if cached_data.get("llm_extraction"):
+                    if not cached_data.get("llm_extraction"):
+                        try:
+                            from core.management_guidance_engine import extract_management_guidance
+                            cached_data["llm_extraction"] = extract_management_guidance(symbol)
+                        except Exception:
+                            pass
+                    elif cached_data.get("llm_extraction"):
                         llm = cached_data["llm_extraction"]
                         if not llm.get("strategic_intent"):
                             tone = float(llm.get("mgmt_tone", 0) or 0)
                             llm["strategic_intent"] = ("Management indicates active capital expenditure into capacity expansion, technology modernization, and core vertical growth." if tone >= 0.15 else "Management indicates disciplined capital preservation, steady maintenance capex, and cost absorption.")
                             llm["margin_guidance"] = ("Operating margins projected stable-to-expanding with operating leverage." if tone >= 0.15 else "Margin stance remains conservative with stringent working capital controls.")
+                    # Ensure cached headlines have materiality and impact labels
+                    all_cached = cached_data.get("all_headlines", [])
+                    if all_cached and not all_cached[0].get("impact_label"):
+                        try:
+                            from core.news_intelligence_engine import enrich_news_feed
+                            conn = sqlite3.connect(DB_PATH, timeout=5)
+                            for h in all_cached:
+                                h["symbol"] = symbol
+                            enriched = enrich_news_feed(conn, all_cached)
+                            conn.close()
+                            cached_data["all_headlines"] = enriched
+                        except Exception:
+                            pass
                     return cached_data
         except Exception:
             pass
@@ -887,22 +1146,14 @@ def get_external_sentiment(symbol, yfinance_symbol, company_name="", instrument_
     all_hl.sort(key=lambda x: abs(x["score"])*x["time_weight"], reverse=True)
     y_wa = _td_avg(yhl) if yhl else None
     g_wa = _td_avg(ghl) if ghl else None
-    # ── Source 4: LLM mgmt_tone (free local extraction via llm_extractor) ─────
+    # ── Source 4: Management Guidance & Strategic Tone Extraction ─────
     llm_result = None
     mgmt_tone  = None
     guidance   = "none"
-    llm_result = None
     try:
         if instrument_type == "EQUITY":
-            from core.llm_extractor import _get_cached
-            llm_result = _get_cached(symbol)
-            if not llm_result:
-                # Fast local rule-based fallback from headlines if not in cache (Bug 16 & 21 fix)
-                from core.llm_extractor import _rules_extract, _save_extraction
-                context = "\n".join([f"{h.get('title','')}. {h.get('snippet','')}" for h in all_hl[:10]])
-                if context.strip():
-                    llm_result = _rules_extract(context)
-                    _save_extraction(symbol, "", llm_result)
+            from core.management_guidance_engine import extract_management_guidance
+            llm_result = extract_management_guidance(symbol)
             if llm_result:
                 mgmt_tone = llm_result.get("mgmt_tone")
                 guidance  = llm_result.get("guidance_direction", "none")
@@ -915,6 +1166,26 @@ def get_external_sentiment(symbol, yfinance_symbol, company_name="", instrument_
     if analyst.get("analyst_count",0)>0: sc.append(analyst["score"]); wt.append(min(analyst["analyst_count"],20)*1.5)
     if mgmt_tone is not None:           sc.append(mgmt_tone); wt.append(8.0)  # fixed weight for LLM tone
     ext = round(max(-1.0,min(1.0,sum(s*w for s,w in zip(sc,wt))/sum(wt))),3) if sc else 0.0
+        # Enrich all headlines with structured intelligence & quant confluence using NewsIntelligenceEngine
+    quant_ctx = _get_symbol_quant_context(symbol)
+    try:
+        from core.news_intelligence_engine import enrich_news_feed
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        # Format items for enrich_news_feed
+        feed_items = []
+        for h in all_hl:
+            h_copy = dict(h)
+            h_copy["symbol"] = symbol
+            feed_items.append(h_copy)
+        enriched_feed = enrich_news_feed(conn, feed_items)
+        conn.close()
+        # Merge back
+        for orig, enr in zip(all_hl, enriched_feed):
+            orig.update(enr)
+    except Exception as e:
+        for h in all_hl:
+            _enrich_headline_intelligence(h, symbol, name, quant_ctx)
+
     narr = _narrative(all_hl[:20], analyst, symbol, name, instrument_type)
     _save_training(all_hl, symbol, instrument_type)
     

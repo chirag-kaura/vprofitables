@@ -1027,8 +1027,20 @@ def run_autonomous_radar_scan(
         # Sort candidates by confluence score descending
         candidates.sort(key=lambda c: c["confluence_score"], reverse=True)
 
-        # Select top candidates up to max_stage_count (in-place update or fresh staging)
-        top_candidates = candidates[:max_stage_count]
+        # Failure 5 Fix: Cross-Sectional Sector Crowding Cap (Max 2 stocks per sector)
+        from data.instruments import get_instrument
+        top_candidates = []
+        sector_counts = {}
+        for cand in candidates:
+            inst = get_instrument(cand["symbol"])
+            sec = inst.sector if inst and inst.sector else "Diversified"
+            if sector_counts.get(sec, 0) >= 2:
+                continue
+            sector_counts[sec] = sector_counts.get(sec, 0) + 1
+            top_candidates.append(cand)
+            if len(top_candidates) >= max_stage_count:
+                break
+
         staged_signals = []
 
         for cand in top_candidates:
@@ -1229,3 +1241,189 @@ def sync_and_dispatch_tracker_desk(
             conn.close()
 
 
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. 4-STAGE GATED ARCHITECTURE ENGINE (SCAN -> TRACK -> READY -> FIRE)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_4stage_pipeline(
+    as_of_date: Optional[str] = None,
+    send_notifications: bool = True,
+    conn: Optional[sqlite3.Connection] = None
+) -> Dict[str, Any]:
+    """
+    Executes the Complete 4-Stage Gated Architecture:
+      Stage 1: SCAN (Cycle Engines generate Candidates) -> Basket
+      Stage 2: TRACK (Daily 4-Pillar Confirmation Scoring: Structure, Options, Smart Money, Sentiment)
+      Stage 3: READY (Price Zone + Cluster Stop and Target + R:R >= 2.0 Gate)
+      Stage 4: FIRE (Intraday VWAP Reclaim and Volume Surge Trigger)
+    """
+    should_close = False
+    if conn is None:
+        conn = get_db_connection()
+        should_close = True
+
+    from core.pillar_engine import score_pillars
+    from core.gann_math import nearest_sq9
+    from core.notifier import send_execution_trigger_alert, send_invalidation_alert
+
+    as_of = as_of_date or date.today().isoformat()
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    stage_summary = {
+        "as_of_date": as_of,
+        "executed_at": now_iso,
+        "stage_1_scanned": 0,
+        "stage_2_tracked": [],
+        "stage_3_ready": [],
+        "stage_4_fired": [],
+        "killed_invalidated": [],
+        "expired": []
+    }
+
+    try:
+        init_tracker_tables(conn)
+        active_trackers = get_active_trackers(conn=conn)
+        stage_summary["stage_1_scanned"] = len(active_trackers)
+
+        for item in active_trackers:
+            sig_id = item["id"]
+            sym = item["symbol"]
+            curr_status = item.get("status", "STAGED_TRACKER")
+            created_at_str = item.get("created_at") or now_iso
+
+            # Compute age in basket
+            try:
+                created_dt = datetime.fromisoformat(created_at_str.split(" ")[0])
+                as_of_dt = datetime.fromisoformat(as_of)
+                age_days = (as_of_dt - created_dt).days
+            except Exception:
+                age_days = 0
+
+            # ── Stage 2: Daily 4-Pillar Scoring ─────────────────────────
+            pillar_res = score_pillars(sym, trade_date=as_of, conn=conn)
+            composite_score = pillar_res["composite_score"]
+            is_ready = pillar_res["is_ready"]
+            is_killed = pillar_res["is_killed"]
+            kill_reasons = pillar_res.get("reasons_kill", [])
+            confirm_reasons = pillar_res.get("reasons_confirm", [])
+
+            # Hard Kill Rule
+            if is_killed:
+                new_status = "INVALIDATED"
+                conn.execute("""
+                    UPDATE forward_signals SET status = ?, exit_reason = ?, updated_at = ? WHERE id = ?
+                """, (new_status, "; ".join(kill_reasons), now_iso, sig_id))
+                conn.execute("""
+                    UPDATE tracker_bucket SET status = ?, updated_at = ? WHERE id = ?
+                """, (new_status, now_iso, sig_id))
+                conn.commit()
+
+                log_tracker_event(
+                    signal_id=sig_id,
+                    symbol=sym,
+                    event_type="CHECKPOINT_CHANGE",
+                    headline=f"Setup Invalidated by Pillar Gate (Score: {composite_score})",
+                    payload={"kill_reasons": kill_reasons, "pillar_scores": pillar_res["pillar_scores"]},
+                    conn=conn
+                )
+                if send_notifications:
+                    send_invalidation_alert(sym, item, "; ".join(kill_reasons))
+
+                stage_summary["killed_invalidated"].append({
+                    "symbol": sym,
+                    "signal_id": sig_id,
+                    "composite_score": composite_score,
+                    "reasons": kill_reasons
+                })
+                continue
+
+            # Timeout Rule: 15 days in basket without reaching READY
+            if age_days > 15 and not is_ready:
+                new_status = "EXPIRED"
+                conn.execute("""
+                    UPDATE forward_signals SET status = ?, exit_reason = '15-day timeout in basket', updated_at = ? WHERE id = ?
+                """, (new_status, now_iso, sig_id))
+                conn.execute("""
+                    UPDATE tracker_bucket SET status = ?, updated_at = ? WHERE id = ?
+                """, (new_status, now_iso, sig_id))
+                conn.commit()
+                stage_summary["expired"].append({"symbol": sym, "signal_id": sig_id, "age_days": age_days})
+                continue
+
+            # Stage 2 Tracking Update
+            stage_summary["stage_2_tracked"].append({
+                "symbol": sym,
+                "composite_score": composite_score,
+                "scores": pillar_res["pillar_scores"],
+                "age_days": age_days
+            })
+
+            # ── Stage 3: READY — Price Zone + Stop + Target + R:R ────────
+            if is_ready:
+                cur_row = conn.execute("SELECT close FROM daily_prices WHERE symbol = ? ORDER BY trade_date DESC LIMIT 1", (sym,)).fetchone()
+                spot = float(cur_row[0]) if cur_row else 1000.0
+
+                sq = nearest_sq9(spot)
+                stop_loss = float(sq.get("nearest_support", spot * 0.96))
+                target1 = float(sq.get("nearest_resistance", spot * 1.08))
+                target2 = float(sq.get("next_resistance", spot * 1.15))
+
+                risk = max(1.0, spot - stop_loss)
+                reward = max(1.0, target1 - spot)
+                rr_ratio = round(reward / risk, 2)
+
+                # R:R Gate: Must be >= 2.0:1
+                if rr_ratio < 2.0:
+                    logger.info(f"[{sym}] Stage 3 Skipped: R:R {rr_ratio}:1 is below 2.0:1 hurdle.")
+                    continue
+
+                entry_zone_min = round(spot * 0.995, 2)
+                entry_zone_max = round(spot * 1.010, 2)
+
+                ready_payload = {
+                    "entry_zone": [entry_zone_min, entry_zone_max],
+                    "stop_loss": stop_loss,
+                    "target1": target1,
+                    "target2": target2,
+                    "rr_ratio": rr_ratio,
+                    "pillar_scores": pillar_res["pillar_scores"],
+                    "confirm_reasons": confirm_reasons
+                }
+                stage_summary["stage_3_ready"].append({"symbol": sym, "signal_id": sig_id, **ready_payload})
+
+                # ── Stage 4: FIRE — VWAP Reclaim & Execution Trigger ────
+                dist_ema20 = pillar_res["raw_features"].get("dist_to_ema20_pct", 0.0)
+                deliv_surge = pillar_res["raw_features"].get("delivery_surge_ratio", 1.0)
+
+                if dist_ema20 >= -0.5 and deliv_surge >= 1.0:
+                    new_status = "CONFIRMED_TRIGGER"
+                    conn.execute("""
+                        UPDATE forward_signals 
+                        SET status = ?, entry = ?, stop_loss = ?, target1 = ?, target2 = ?, rr_ratio = ?, updated_at = ?
+                        WHERE id = ?
+                    """, (new_status, spot, stop_loss, target1, target2, rr_ratio, now_iso, sig_id))
+                    conn.execute("""
+                        UPDATE tracker_bucket 
+                        SET status = ?, stop_loss = ?, target1 = ?, target2 = ?, rr_ratio = ?, updated_at = ?
+                        WHERE id = ?
+                    """, (new_status, stop_loss, target1, target2, rr_ratio, now_iso, sig_id))
+                    conn.commit()
+
+                    if send_notifications:
+                        send_execution_trigger_alert(sym, item, ready_payload)
+
+                    stage_summary["stage_4_fired"].append({
+                        "symbol": sym,
+                        "signal_id": sig_id,
+                        "entry": spot,
+                        "stop_loss": stop_loss,
+                        "target": target1,
+                        "rr_ratio": rr_ratio
+                    })
+
+        return stage_summary
+    finally:
+        if should_close:
+            conn.close()

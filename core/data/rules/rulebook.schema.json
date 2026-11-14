@@ -1,0 +1,121 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TradingRulebook",
+  "description": "Schema definition for domain-specific trading rulebooks",
+  "type": "array",
+  "items": {
+    "$ref": "#/definitions/Rule"
+  },
+  "definitions": {
+    "Rule": {
+      "type": "object",
+      "required": [
+        "rule_id",
+        "domain",
+        "source_book",
+        "chapter",
+        "name",
+        "market_context",
+        "trigger_conditions",
+        "volume_confirmation",
+        "target_formula",
+        "invalidation_rules",
+        "actionable_takeaway",
+        "core_thesis",
+        "execution_trigger",
+        "volume_filter",
+        "measured_target",
+        "invalidation"
+      ],
+      "properties": {
+        "rule_id": {
+          "type": "string",
+          "pattern": "^[A-Z0-9_]+$",
+          "minLength": 3,
+          "description": "Unique uppercase alphanumeric rule identifier with underscores"
+        },
+        "domain": {
+          "type": "string",
+          "enum": [
+            "classical_patterns",
+            "candlesticks_and_tape",
+            "gann_and_astro_cycles",
+            "trader_psychology_tape"
+          ],
+          "description": "Canonical domain partition for rulebook routing"
+        },
+        "source_book": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Title of the authoritative source publication"
+        },
+        "chapter": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Chapter, section, or lecture reference"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Concise human-readable pattern or rule name"
+        },
+        "market_context": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Market trend regime, prerequisite structure, or macroeconomic environment"
+        },
+        "trigger_conditions": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Specific mathematical and price conditions required for trade initiation"
+        },
+        "volume_confirmation": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Volume filters, Relative Volume (RVOL) thresholds, or tape turnover criteria"
+        },
+        "target_formula": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Mathematical formula or numerical price projection calculation"
+        },
+        "invalidation_rules": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Deterministic stop loss, pattern breach, or exit conditions"
+        },
+        "actionable_takeaway": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Direct tactical directive and behavioral trading execution instruction"
+        },
+        "core_thesis": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Legacy alias for market_context"
+        },
+        "execution_trigger": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Legacy alias for trigger_conditions"
+        },
+        "volume_filter": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Legacy alias for volume_confirmation"
+        },
+        "measured_target": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Legacy alias for target_formula"
+        },
+        "invalidation": {
+          "type": "string",
+          "minLength": 10,
+          "description": "Legacy alias for invalidation_rules"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

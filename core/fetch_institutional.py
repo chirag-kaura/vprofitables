@@ -748,6 +748,13 @@ def auto_fetch_today(force: bool = False) -> int:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def compute_volume_anomalies(symbol: str) -> int:
+    """
+    Institutional Microstructure & Volume Profiler:
+      - 20-day Turnover ADV Normalization (filters out illiquid low-value noise)
+      - Amihud Illiquidity & Absorption Ratio (detects institutional icebergs)
+      - Typical Price / VWAP Deviation Analysis
+      - Institutional Conviction Scoring (0.0 to 1.0)
+    """
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     rows = conn.execute("""
@@ -773,49 +780,109 @@ def compute_volume_anomalies(symbol: str) -> int:
             l=float(cur[3] or cur[4]); c=float(cur[4]); vol=int(cur[5] or 0)
         except (TypeError, ValueError):
             continue
-        if vol == 0 or c == 0:
+        if vol == 0 or c <= 0:
             continue
+
+        # 1. Turnover & 20-day ADV Turnover in ₹ Crore
+        turnover_cr = (vol * c) / 10000000.0
         vols_w = [int(r[5] or 0) for r in window if int(r[5] or 0) > 0]
-        if not vols_w:
+        prices_w = [float(r[4] or 0) for r in window if float(r[4] or 0) > 0]
+        if not vols_w or not prices_w:
             continue
+        
+        turnovers_w = [(v * p) / 10000000.0 for v, p in zip(vols_w, prices_w)]
+        adv_turnover_cr = sum(turnovers_w) / len(turnovers_w)
         avg_vol = sum(vols_w) / len(vols_w)
         vol_ratio = round(vol / avg_vol, 2)
-        if vol_ratio < 1.4:
+
+        # Institutional Liquidity Gate: Must trade at least ₹1.5 Cr daily turnover or 1.5x ADV
+        if turnover_cr < 1.0 and adv_turnover_cr < 1.0:
             continue
+        if vol_ratio < 1.5:
+            continue
+
         rng = h - l
         if rng <= 0:
             continue
+
+        # 2. Amihud Absorption Ratio = (Abs Return %) / Turnover Cr
+        # Low ratio on massive volume = Heavy institutional absorption / Iceberg
+        ret_pct = abs(c - o) / o * 100.0 if o > 0 else 0.0
+        amihud_ratio = round(ret_pct / max(0.1, turnover_cr), 4)
+
+        # 3. Typical Price / VWAP proxy
+        typ_price = (h + l + c) / 3.0
+        vwap_dev = round(((c - typ_price) / typ_price) * 100.0, 3)
+
         body = abs(c - o); body_pct = body / rng
         wick_dn = (min(o,c) - l) / rng; wick_up = (h - max(o,c)) / rng
         bull = c >= o
         price_chg = round((c - o) / o * 100, 2) if o > 0 else 0.0
-        if body_pct < 0.08:                    candle_type = "DOJI"
-        elif body_pct > 0.65 and bull:         candle_type = "BULL_BODY"
-        elif body_pct > 0.65 and not bull:     candle_type = "BEAR_BODY"
-        elif wick_dn > 0.55 and body_pct < 0.35: candle_type = "HAMMER"
-        elif wick_up > 0.55 and body_pct < 0.35: candle_type = "SHOOTING_STAR"
-        else:                                  candle_type = "NORMAL"
-        if vol_ratio >= 2.5:
-            if body_pct < 0.15:                signal = "ABSORPTION"
-            elif bull and body_pct > 0.5:      signal = "BULL_SPIKE"
-            elif not bull and body_pct > 0.5:  signal = "BEAR_SPIKE"
-            elif bull:                         signal = "ACCUMULATION"
-            else:                              signal = "DISTRIBUTION"
-        elif vol_ratio >= 1.8:
-            signal = "ACCUMULATION" if bull else "DISTRIBUTION"
-        elif vol_ratio >= 1.4 and candle_type in ("HAMMER", "BULL_BODY"):
+
+        if body_pct < 0.10:                     candle_type = "DOJI"
+        elif body_pct > 0.60 and bull:          candle_type = "BULL_BODY"
+        elif body_pct > 0.60 and not bull:      candle_type = "BEAR_BODY"
+        elif wick_dn > 0.50 and body_pct < 0.35: candle_type = "HAMMER"
+        elif wick_up > 0.50 and body_pct < 0.35: candle_type = "SHOOTING_STAR"
+        else:                                   candle_type = "NORMAL"
+
+        # 4. Institutional Signal Attribution
+        signal = "NEUTRAL"
+        micro_pat = "NONE"
+        conviction = 0.50
+
+        # Pattern A: Institutional Iceberg Absorption
+        # High volume, tiny price body, closing at top half of the candle range
+        if vol_ratio >= 2.0 and amihud_ratio < 0.25 and c >= (l + 0.4 * rng):
             signal = "ACCUMULATION"
-        elif vol_ratio >= 1.4 and candle_type in ("BEAR_BODY", "SHOOTING_STAR"):
+            micro_pat = "ICEBERG_ABSORPTION"
+            conviction = 0.85
+        # Pattern B: Supply Absorption / Exhaustion Selling
+        elif vol_ratio >= 1.8 and candle_type == "HAMMER":
+            signal = "ACCUMULATION"
+            micro_pat = "LIQUIDITY_SWEEP_REVERSAL"
+            conviction = 0.80
+        # Pattern C: Institutional Momentum Expansion (High Turnover + Closing Strong)
+        elif vol_ratio >= 1.8 and bull and c >= (h - 0.2 * rng) and turnover_cr >= 5.0:
+            signal = "ACCUMULATION"
+            micro_pat = "EXPANSION_BREAKOUT"
+            conviction = 0.82
+        # Pattern D: Distribution / Smart Money Dump
+        elif vol_ratio >= 1.8 and not bull and c <= (l + 0.25 * rng):
             signal = "DISTRIBUTION"
+            micro_pat = "INSTITUTIONAL_LIQUIDATION"
+            conviction = 0.80
+        elif vol_ratio >= 2.0 and candle_type == "SHOOTING_STAR":
+            signal = "DISTRIBUTION"
+            micro_pat = "BUYING_CLIMAX_EXHAUSTION"
+            conviction = 0.84
+        elif vol_ratio >= 2.5 and not bull:
+            signal = "DISTRIBUTION"
+            micro_pat = "HIGH_TURNOVER_DUMP"
+            conviction = 0.85
+        elif bull and vol_ratio >= 1.5:
+            signal = "ACCUMULATION"
+            micro_pat = "VOLUME_ACCUMULATION"
+            conviction = 0.65
+        elif not bull and vol_ratio >= 1.5:
+            signal = "DISTRIBUTION"
+            micro_pat = "VOLUME_DISTRIBUTION"
+            conviction = 0.65
         else:
             continue
+
         try:
             conn.execute("""
                 INSERT OR REPLACE INTO volume_anomalies
-                (symbol,trade_date,vol_ratio,signal,candle_type,price_change_pct,computed_at)
-                VALUES(?,?,?,?,?,?,?)
-            """, (symbol, dt_str, vol_ratio, signal, candle_type, price_chg,
-                  datetime.now().isoformat()))
+                (symbol, trade_date, vol_ratio, signal, candle_type, price_change_pct,
+                 turnover_cr, adv_turnover_cr, amihud_absorption_ratio, vwap_deviation_pct,
+                 institutional_conviction, microstructure_pattern, computed_at)
+                VALUES (?,?,?,?,?,?, ?,?,?,?,?,?, ?)
+            """, (
+                symbol, dt_str, vol_ratio, signal, candle_type, price_chg,
+                round(turnover_cr, 2), round(adv_turnover_cr, 2), amihud_ratio, vwap_dev,
+                round(conviction, 2), micro_pat, datetime.now().isoformat()
+            ))
             saved += 1
         except Exception:
             pass

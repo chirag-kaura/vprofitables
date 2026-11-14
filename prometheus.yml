@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  - job_name: "vprofitables_engine"
+    metrics_path: "/metrics"
+    static_configs:
+      # Scrapes both host machine (port 5050) and docker internal network (port 8080)
+      - targets: ["host.docker.internal:5050", "vprofitables:8080"]
+
+  - job_name: "otel_collector"
+    metrics_path: "/metrics"
+    static_configs:
+      # Scrapes Prometheus metrics exported by OTel collector
+      - targets: ["otel-collector:8889"]

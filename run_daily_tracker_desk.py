@@ -72,6 +72,7 @@ def parse_arguments():
     parser.add_argument("--no-notify", action="store_true", help="Disable email and WhatsApp notifications (dry run)")
     parser.add_argument("--min-confluence", type=int, default=70, help="Minimum confluence score for staging (default: 70)")
     parser.add_argument("--max-stage", type=int, default=5, help="Maximum setups to stage in one run (default: 5)")
+    parser.add_argument("--pipeline-4stage", action="store_true", help="Execute 4-Stage Gated Architecture (Scan -> Track -> Ready -> Fire)")
     parser.add_argument("--date", type=str, default=None, help="Evaluation as-of date (YYYY-MM-DD, default: today)")
     return parser.parse_args()
 
@@ -96,7 +97,8 @@ def main():
         sync_and_dispatch_tracker_desk,
         run_autonomous_radar_scan,
         advance_tracked_signals,
-        get_active_trackers
+        get_active_trackers,
+        run_4stage_pipeline
     )
 
     init_tracker_tables()
@@ -122,6 +124,23 @@ def main():
             print(f"\n  [OK] Verification Gates Complete: {len(transitions)} signals evaluated.")
             for t in transitions:
                 print(f"       -> {t['symbol']}: Status={t['new_status']} | Gates Passed={t['checkpoints_passed']}/4 | Action={t['action']}")
+
+        elif args.pipeline_4stage:
+            logger.info("[4-STAGE] Executing 4-Stage Gated Architecture (Scan -> Track -> Ready -> Fire)...")
+            stage_res = run_4stage_pipeline(as_of_date=as_of, send_notifications=send_notifications)
+            print("\n  [OK] 4-Stage Gated Pipeline Complete:")
+            print(f"       Stage 1 Candidates Scanned : {stage_res.get('stage_1_scanned', 0)}")
+            print(f"       Stage 2 Actively Tracked   : {len(stage_res.get('stage_2_tracked', []))}")
+            for trk in stage_res.get("stage_2_tracked", []):
+                print(f"         * {trk['symbol']:<10} | Composite Score: {trk['composite_score']:+.1f} | Age: {trk['age_days']}d")
+            print(f"       Stage 3 Ready for Zone     : {len(stage_res.get('stage_3_ready', []))}")
+            for rdy in stage_res.get("stage_3_ready", []):
+                print(f"         * {rdy['symbol']:<10} | Zone: Rs.{rdy['entry_zone'][0]} - Rs.{rdy['entry_zone'][1]} | SL: Rs.{rdy['stop_loss']} | T1: Rs.{rdy['target1']} | R:R {rdy['rr_ratio']}:1")
+            print(f"       Stage 4 Fired Execution    : {len(stage_res.get('stage_4_fired', []))}")
+            for frd in stage_res.get("stage_4_fired", []):
+                print(f"         * [FIRE] {frd['symbol']:<10} | Entry: Rs.{frd['entry']} | Target: Rs.{frd['target']} | SL: Rs.{frd['stop_loss']}")
+            print(f"       Invalidated / Killed       : {len(stage_res.get('killed_invalidated', []))}")
+            print(f"       Expired (15d Timeout)      : {len(stage_res.get('expired', []))}")
 
         elif args.quick_check:
             logger.info("[QUICK-CHECK] Auditing pending dossiers and 4-checkpoint gates...")
@@ -175,6 +194,26 @@ def main():
                 status_icon = "[TRIGGER]" if t["new_status"] == "CONFIRMED_TRIGGER" else "[INVALIDATED]" if t["new_status"] == "INVALIDATED" else "[MONITOR]"
                 print(f"    * {status_icon:<13} {t['symbol']:<10} | {t['old_status']} -> {t['new_status']} | Gates: {t['checkpoints_passed']}/4 passed | Action: {t['action']}")
             print("-" * 65)
+
+        # ── 5. Autonomous Trade Execution & Dynamic GTT Engine ──────────────
+        from core.autonomous_trader import run_autonomous_trading_cycle
+        print("\n" + "=" * 65)
+        print("  AUTONOMOUS TRADE EXECUTION & GTT ORDER ENGINE")
+        print("=" * 65)
+        trade_res = run_autonomous_trading_cycle(as_of_date=as_of, send_notifications=send_notifications)
+        print(f"  Exits Executed        : {trade_res.get('exits_count', 0)}")
+        for ex in trade_res.get("exits_executed", []):
+            print(f"    * [EXIT] {ex['symbol']} | Reason: {ex['reason']} | Price: Rs.{ex['exit_price']:,.2f} | PnL: Rs.{ex['realized_pnl']:+,.2f}")
+
+        print(f"  Entries Filled        : {trade_res.get('entries_count', 0)}")
+        for en in trade_res.get("entries_executed", []):
+            print(f"    * [FILL] {en['symbol']} | Shares: {en['shares']} | Entry: Rs.{en['entry_price']:,.2f} | Cost: Rs.{en['total_cost']:,.2f} | SL: Rs.{en['stop_loss']:,.2f} | T1: Rs.{en['target1']:,.2f}")
+
+        p_fin = trade_res.get("portfolio_financials", {})
+        print(f"  Available Cash        : Rs.{p_fin.get('cash_balance', 0.0):,.2f}")
+        print(f"  Current Open Equity   : Rs.{p_fin.get('total_equity', 0.0):,.2f}")
+        print(f"  Open Positions Count  : {p_fin.get('open_positions_count', 0)}")
+        print("=" * 65)
 
         elapsed = round(time.time() - start_time, 2)
         print(f"\n[DONE] Autonomous Tracker Desk successfully finished in {elapsed}s.")

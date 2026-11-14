@@ -376,6 +376,9 @@ function managePosition(id) {
     btn.style.color = active ? 'var(--cyan)' : 'var(--dim)';
   });
   portfolioTab('orderbook');
+  setTimeout(() => {
+    if (typeof loadOrderBook === 'function') loadOrderBook();
+  }, 60);
 }
 
 async function loadOrderBook() {
@@ -447,16 +450,16 @@ async function loadOrderBook() {
       let actionHtml = '';
       if (!isClosed) {
         actionHtml = `
-          <button onclick="modifyOrder(${jsId})"
+          <button onclick='modifyOrder(${jsId})'
             style="padding:3px 8px;background:transparent;border:1px solid var(--cyan);color:var(--cyan);
             font-size:0.6rem;cursor:pointer;border-radius:2px;font-family:Share Tech Mono,monospace;margin-right:3px;">✎ MOD</button>
-          <button onclick="partialExit(${jsId},${jsSymbol},${Number(t.shares) || 0})"
+          <button onclick='partialExit(${jsId},${jsSymbol},${Number(t.shares) || 0})'
             style="padding:3px 8px;background:transparent;border:1px solid var(--gold);color:var(--gold);
             font-size:0.6rem;cursor:pointer;border-radius:2px;font-family:Share Tech Mono,monospace;margin-right:3px;">½ PART</button>
-          <button onclick="closeOrder(${jsId},${Number(t.entry_price) || 0})"
+          <button onclick='closeOrder(${jsId},${Number(t.entry_price) || 0})'
             style="padding:3px 8px;background:transparent;border:1px solid var(--red);color:var(--red);
             font-size:0.6rem;cursor:pointer;border-radius:2px;font-family:Share Tech Mono,monospace;margin-right:3px;">✕ CLOSE</button>
-          <button onclick="deleteOrder(${jsId})"
+          <button onclick='deleteOrder(${jsId})'
             style="padding:3px 8px;background:transparent;border:1px solid rgba(255,255,255,0.15);color:var(--dim);
             font-size:0.6rem;cursor:pointer;border-radius:2px;font-family:Share Tech Mono,monospace;">🗑</button>`;
       } else {
@@ -464,7 +467,7 @@ async function loadOrderBook() {
       }
 
       html += `<div class="ob-row" id="ob-row-${t.id}">
-        <div style="color:var(--gold);font-weight:700;">${t.symbol}</div>
+        <div style="color:var(--gold);font-weight:700;"><button type="button" onclick="event.stopPropagation();openSymbolChart(\'' + String(t.symbol || '').replace(/\'/g, "\\'") + '\')" style="padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:inherit;cursor:pointer;text-decoration:underline;text-decoration-color:rgba(255,255,255,0.25);">${t.symbol}</button></div>
         <div><span style="font-size:0.58rem;padding:2px 5px;background:rgba(255,255,255,0.07);border-radius:2px;color:var(--dim);">${typeTag}</span></div>
         <div style="text-align:right;">₹${fmt2(t.entry_price)}</div>
         <div style="text-align:right;color:var(--red);">₹${fmt2(t.stop_loss)}</div>
@@ -507,10 +510,10 @@ function modifyOrder(id) {
   cells[4].innerHTML = `<input class="ob-input" id="ob-t1-${id}" value="${t1Text}" type="number" step="0.05">`;
   cells[5].innerHTML = `<input class="ob-input" id="ob-t2-${id}" value="${t2Text}" type="number" step="0.05">`;
   cells[9].innerHTML = `
-    <button onclick="saveOrderModify(${JSON.stringify(String(id))})"
+    <button onclick='saveOrderModify(${JSON.stringify(String(id))})'
       style="padding:3px 8px;background:rgba(41,98,255,0.2);border:1px solid var(--cyan);color:var(--cyan);
       font-size:0.62rem;cursor:pointer;border-radius:2px;font-family:Share Tech Mono,monospace;margin-right:3px;">✓ SAVE</button>
-    <button onclick="cancelOrderModify(${JSON.stringify(String(id))})"
+    <button onclick='cancelOrderModify(${JSON.stringify(String(id))})'
       style="padding:3px 8px;background:transparent;border:1px solid var(--border);color:var(--dim);
       font-size:0.62rem;cursor:pointer;border-radius:2px;font-family:Share Tech Mono,monospace;">✕ CANCEL</button>`;
 }
@@ -783,7 +786,7 @@ function ptfRenderTable() {
     html += '<div class="ptf-row">' +
       '<div>' +
         '<div style="font-weight:600;font-size:0.82rem;color:var(--text);">' +
-          '<button type="button" onclick="event.stopPropagation();openSymbolChart(' + JSON.stringify(String(t.symbol || '')) + ')" ' +
+          '<button type="button" onclick="event.stopPropagation();openSymbolChart(\'' + String(t.symbol || '').replace(/\'/g, "\\'") + '\')" ' +
             'style="padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:inherit;cursor:pointer;text-decoration:underline;text-decoration-color:rgba(255,255,255,0.25);">' +
             t.symbol + '</button>' + badge + typeTag + '</div>' +
         '<div style="font-size:0.62rem;color:var(--dim);margin-top:2px;">' +
@@ -805,10 +808,10 @@ function ptfRenderTable() {
         '<div style="font-size:0.62rem;color:' + color(pnl) + ';">' + sign(pnlPct) + pnlPct.toFixed(2) + '%</div>' +
       '</div>' +
       '<div style="text-align:right;">' +
-        '<button onclick="closePosition(' + JSON.stringify(String(t.id)) + ',' + exitCmp + ')" ' +
+        '<button onclick="closePosition(\'' + String(t.id).replace(/\'/g, "\\'") + '\',' + Number(exitCmp || 0) + ')" ' +
           'style="padding:5px 10px;background:rgba(239,68,68,0.12);border:1px solid var(--red);' +
           'color:var(--red);border-radius:4px;font-size:0.68rem;font-weight:700;cursor:pointer;margin-right:4px;">EXIT</button>' +
-        '<button onclick="managePosition(' + JSON.stringify(String(t.id)) + ')" ' +
+        '<button onclick="managePosition(\'' + String(t.id).replace(/\'/g, "\\'") + '\')" ' +
           'style="padding:5px 8px;background:transparent;border:1px solid var(--border);' +
           'color:var(--cyan);border-radius:4px;font-size:0.65rem;cursor:pointer;">MANAGE</button>' +
       '</div>' +
@@ -934,7 +937,7 @@ function ptfRenderDrivers() {
     html += `
       <div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:0;
         padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.04);align-items:center;">
-        <div style="font-weight:600;font-size:0.8rem;color:var(--text);">${t.symbol}</div>
+        <div style="font-weight:600;font-size:0.8rem;color:var(--text);"><button type="button" onclick="event.stopPropagation();openSymbolChart(\'' + String(t.symbol || '').replace(/\'/g, "\\'") + '\')" style="padding:0;border:0;background:none;color:inherit;font:inherit;font-weight:inherit;cursor:pointer;text-decoration:underline;text-decoration-color:rgba(255,255,255,0.25);">${t.symbol}</button></div>
         <div style="text-align:right;font-size:0.78rem;color:var(--cyan);">${wh52}</div>
         <div style="text-align:right;font-size:0.78rem;color:var(--text);">${cmp.toFixed(2)}</div>
         <div style="text-align:right;font-size:0.78rem;font-weight:600;color:${col};">${pctStr}</div>

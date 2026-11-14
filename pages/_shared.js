@@ -849,7 +849,7 @@ async function api(endpoint, params={}) {
 
     'alert_get','alert_set','alert_delete','alert_check',
 
-    'risk_dashboard','risk_settings_get','risk_settings_save','correlation_matrix',
+    'risk_dashboard','risk_settings_get','risk_settings_save','correlation_matrix','macro_context',
 
     'analytics_data','analytics_whatsapp_report', 'onboarding/check', 'onboarding/submit', 'auth/login', 'auth/signup',
 
@@ -3256,24 +3256,39 @@ async function deployForwardSignals() {
     } catch(e) {}
     const label = document.getElementById('vprof-chat-model-label');
     if (label) {
-      if (modelName.includes('7b')) label.textContent = 'Qwen 2.5 7B (Edge)';
-      else if (modelName.includes('gemma')) label.textContent = 'Gemma Latest (Edge)';
-      else if (modelName.includes('13b') || modelName.includes('finance')) label.textContent = 'Finance 13B (Edge)';
-      else label.textContent = modelName;
+      if (modelName.includes('120b') || modelName.includes('groq') || modelName.includes('openai')) {
+        label.textContent = 'Groq 120B (LangGraph + RAGAS)';
+      } else if (modelName.includes('7b')) {
+        label.textContent = 'Qwen 2.5 7B (Edge)';
+      } else if (modelName.includes('gemma')) {
+        label.textContent = 'Gemma Latest (Edge)';
+      } else if (modelName.includes('13b') || modelName.includes('finance')) {
+        label.textContent = 'Finance 13B (Edge)';
+      } else {
+        label.textContent = modelName;
+      }
     }
   };
 
   function syncChatModelDropdown() {
     try {
-      const saved = localStorage.getItem('vprof_chat_model') || 'qwen2.5:7b';
+      const saved = localStorage.getItem('vprof_chat_model') || 'openai/gpt-oss-120b';
       window.__vprof_selected_model = saved;
       const sel = document.getElementById('vprof-chat-model-select');
       if (sel) sel.value = saved;
       const label = document.getElementById('vprof-chat-model-label');
       if (label) {
-        if (saved.includes('7b')) label.textContent = 'Qwen 2.5 7B (Edge)';
-        else if (saved.includes('gemma')) label.textContent = 'Gemma Latest (Edge)';
-        else if (saved.includes('13b') || saved.includes('finance')) label.textContent = 'Finance 13B (Edge)';
+        if (saved.includes('120b') || saved.includes('groq') || saved.includes('openai')) {
+          label.textContent = 'Groq 120B (LangGraph + RAGAS)';
+        } else if (saved.includes('7b')) {
+          label.textContent = 'Qwen 2.5 7B (Edge)';
+        } else if (saved.includes('gemma')) {
+          label.textContent = 'Gemma Latest (Edge)';
+        } else if (saved.includes('13b') || saved.includes('finance')) {
+          label.textContent = 'Finance 13B (Edge)';
+        } else {
+          label.textContent = saved;
+        }
       }
     } catch(e) {}
   }
@@ -3391,7 +3406,7 @@ async function deployForwardSignals() {
           </div>
           <div class="vprof-msg-bubble">
             <h3 style="color:#f59e0b;display:flex;align-items:center;gap:6px;">
-              <span>V</span> <span style="font-size:0.75rem;color:#94a3b8;font-weight:400;">Institutional Copilot</span>
+              <span>V</span>
             </h3>
             <p>Chat cleared. Ask <strong>V</strong> anything regarding <strong>${window.__vprof_chat_symbol || 'RELIANCE'}</strong> or any of the 500+ tracked equities.</p>
           </div>
@@ -3409,15 +3424,25 @@ async function deployForwardSignals() {
   };
 
   // Send message API call
-  window.sendAIChatMessage = async function() {
+  window.sendAIChatPrompt = function(promptText) {
+    const input = document.getElementById("vprof-chat-input");
+    if (input) {
+      input.value = promptText;
+      window.sendAIChatMessage(promptText);
+    }
+  };
+
+  // Send message API call
+  window.sendAIChatMessage = async function(overrideMsg) {
     const input = document.getElementById("vprof-chat-input");
     const sendBtn = document.getElementById("vprof-chat-send-btn");
     const typing = document.getElementById("vprof-chat-typing");
     const container = document.getElementById("vprof-chat-messages");
 
-    if (!input || !input.value.trim()) return;
-    const msg = input.value.trim();
-    input.value = "";
+    const rawMsg = (typeof overrideMsg === "string" && overrideMsg.trim()) ? overrideMsg : (input ? input.value : "");
+    if (!rawMsg || !rawMsg.trim()) return;
+    const msg = rawMsg.trim();
+    if (input) input.value = "";
 
     // 1. Append User Message
     const userDiv = document.createElement("div");
@@ -3440,7 +3465,7 @@ async function deployForwardSignals() {
         body: JSON.stringify({
           message: msg,
           session_id: getChatSessionId(),
-          model: window.__vprof_selected_model || localStorage.getItem("vprof_chat_model") || "qwen2.5:7b"
+          model: window.__vprof_selected_model || localStorage.getItem("vprof_chat_model") || "openai/gpt-oss-120b"
         })
       }).then(r => r.json());
 
@@ -3475,9 +3500,167 @@ async function deployForwardSignals() {
         const replyHtml = parseMarkdown(res.reply);
         const botDiv = document.createElement("div");
         botDiv.className = "vprof-chat-msg msg-assistant";
+
+        let extraHtml = "";
+
+        // 1. Render Interactive Plotly Candlestick Chart
+        if (res.chart_fig && res.chart_fig.data) {
+          const chartData = res.chart_fig.data;
+          const chartLayout = Object.assign({}, res.chart_fig.layout || {}, {
+            autosize: true,
+            height: 400,
+            margin: { l: 45, r: 25, t: 35, b: 25 },
+            paper_bgcolor: "#0b0f19",
+            plot_bgcolor: "#0b0f19"
+          });
+          const chartId = "vprof-chart-" + Date.now() + "-" + Math.floor(Math.random()*1000);
+          extraHtml += `
+            <div style="margin-top:12px; border:1px solid #1e293b; border-radius:8px; background:#0b0f19; overflow:hidden;">
+              <div id="${chartId}" style="width:100%; min-height:400px;"></div>
+            </div>
+          `;
+          const initChart = () => {
+            const el = document.getElementById(chartId);
+            if (!el) {
+              setTimeout(initChart, 80);
+              return;
+            }
+            if (window.Plotly) {
+              window.Plotly.newPlot(chartId, chartData, chartLayout, { responsive: true, displayModeBar: false });
+            } else {
+              let s = document.getElementById("plotly-cdn-script");
+              if (!s) {
+                s = document.createElement("script");
+                s.id = "plotly-cdn-script";
+                s.src = "/static/js/plotly.min.js";
+                s.onload = () => {
+                  if (window.Plotly && document.getElementById(chartId)) {
+                    window.Plotly.newPlot(chartId, chartData, chartLayout, { responsive: true, displayModeBar: false });
+                  }
+                };
+                document.head.appendChild(s);
+              } else {
+                s.addEventListener("load", () => {
+                  if (window.Plotly && document.getElementById(chartId)) {
+                    window.Plotly.newPlot(chartId, chartData, chartLayout, { responsive: true, displayModeBar: false });
+                  }
+                });
+              }
+            }
+          };
+          setTimeout(initChart, 80);
+        }
+
+        // 2. Expandable Agentic Scorecard & Granular Iteration Inspector
+        if (res.overall_score !== undefined || (res.iteration_traces && res.iteration_traces.length > 0)) {
+          const score = res.overall_score !== undefined ? res.overall_score : 1.0;
+          const scorePct = Math.round(score * 100);
+          const verdictColor = (res.verdict === "PASS" || res.verdict === "REFLEX_PASS") ? "#10b981" : "#f59e0b";
+          const tracesJson = (JSON.stringify(res.iteration_traces || [], null, 2) || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          const execSteps = (res.execution_steps || []).join("\n").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+          let tracesHtml = "";
+          if (res.iteration_traces && res.iteration_traces.length > 0) {
+            tracesHtml = res.iteration_traces.map((it, idx) => {
+              const itScore = (it.evaluation && it.evaluation.overall_score !== undefined) ? it.evaluation.overall_score : "1.0";
+              const itVerdict = (it.evaluation && it.evaluation.verdict) ? it.evaluation.verdict : "PASS";
+              const itBadgeColor = (itVerdict === "PASS" || itVerdict === "REFLEX_PASS") ? "#10b981" : "#f59e0b";
+              
+              let subagentsHtml = "";
+              if (it.subagents_called && it.subagents_called.length > 0) {
+                subagentsHtml = it.subagents_called.map(sub => `
+                  <div style="background:#151c2e; border:1px solid #1e293b; border-radius:5px; padding:6px 10px; margin-top:6px;">
+                    <div style="font-weight:600; color:#38bdf8; font-size:11px;">🤖 ${sub.agent || "Specialist Micro-Agent"}</div>
+                    <div style="color:#94a3b8; font-size:10px; margin-top:2px;"><strong>Action:</strong> ${sub.action || "N/A"}</div>
+                    <div style="color:#cbd5e1; font-size:10px; margin-top:2px;"><strong>Summary:</strong> ${sub.output_summary || "N/A"}</div>
+                  </div>
+                `).join("");
+              } else {
+                subagentsHtml = `<div style="color:#64748b; font-size:10px; margin-top:4px;">Direct synthesis (no external subagents required).</div>`;
+              }
+
+              return `
+                <div style="background:#0b1120; border:1px solid #1e293b; border-radius:6px; padding:8px 10px; margin-top:8px;">
+                  <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <span style="font-weight:700; color:#e2e8f0; font-size:11px;">🔄 Loop Iteration ${it.iteration || (idx + 1)}</span>
+                    <span style="background:${itBadgeColor}22; color:${itBadgeColor}; padding:1px 6px; border-radius:4px; font-size:10px; border:1px solid ${itBadgeColor}44;">
+                      ${itVerdict} (${itScore}/1.0)
+                    </span>
+                  </div>
+                  <div style="margin-top:6px;">
+                    <div style="color:#64748b; font-size:10px; font-weight:600;">1️⃣ Generate Agent Execution (<code>${it.target_agent || "agent"}</code>):</div>
+                    ${subagentsHtml}
+                  </div>
+                  <div style="margin-top:6px; padding-top:6px; border-top:1px dashed #1e293b;">
+                    <div style="color:#64748b; font-size:10px; font-weight:600;">2️⃣ Evaluator Critique:</div>
+                    <div style="color:#94a3b8; font-size:10px; margin-top:2px;">${(it.evaluation && it.evaluation.critique) ? it.evaluation.critique : "All requirements satisfied."}</div>
+                  </div>
+                </div>
+              `;
+            }).join("");
+          }
+
+          extraHtml += `
+            <details style="margin-top:10px; border:1px solid #334155; border-radius:6px; background:#0f172a; padding:8px 12px; font-size:12px;">
+              <summary style="cursor:pointer; color:#94a3b8; font-weight:600; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px;">
+                <span style="display:flex; align-items:center; gap:6px;">
+                  <span>📋 Agentic Scorecard & Inspector</span>
+                  ${res.token_usage && res.token_usage.total_tokens !== undefined ? `
+                    <span style="background:#0369a122; color:#38bdf8; padding:2px 6px; border-radius:4px; border:1px solid #0284c755; font-size:10px; font-weight:600;">
+                      ⚡ ${res.token_usage.total_tokens.toLocaleString()} tokens (Prompt: ${res.token_usage.prompt_tokens.toLocaleString()} | Comp: ${res.token_usage.completion_tokens.toLocaleString()})
+                    </span>
+                  ` : ''}
+                </span>
+                <span style="background:${verdictColor}22; color:${verdictColor}; padding:2px 8px; border-radius:4px; border:1px solid ${verdictColor}55;">
+                  ${res.verdict || "PASS"} (${scorePct}%)
+                </span>
+              </summary>
+              <div style="margin-top:10px; border-top:1px solid #1e293b; padding-top:8px;">
+                <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin-bottom:10px;">
+                  <div style="background:#1e293b; padding:6px 10px; border-radius:4px;">
+                    <div style="color:#64748b; font-size:10px;">Overall Score</div>
+                    <div style="color:#38bdf8; font-weight:700; font-size:14px;">${res.overall_score !== undefined ? res.overall_score : '1.0'}</div>
+                  </div>
+                  <div style="background:#1e293b; padding:6px 10px; border-radius:4px;">
+                    <div style="color:#64748b; font-size:10px;">Simplicity (0.3x)</div>
+                    <div style="color:#a78bfa; font-weight:700; font-size:14px;">${res.simplicity_score !== undefined ? res.simplicity_score : '1.0'}</div>
+                  </div>
+                  <div style="background:#1e293b; padding:6px 10px; border-radius:4px;">
+                    <div style="color:#64748b; font-size:10px;">Feature Content (0.7x)</div>
+                    <div style="color:#34d399; font-weight:700; font-size:14px;">${res.feature_score !== undefined ? res.feature_score : '1.0'}</div>
+                  </div>
+                </div>
+
+                <!-- Structured Iterations Breakdown matching reference project -->
+                <div style="margin-top:10px;">
+                  <div style="color:#38bdf8; font-size:11px; font-weight:700;">🔬 Granular Multi-Agent Iteration Inspector:</div>
+                  ${tracesHtml}
+                </div>
+
+                <!-- Chronological Execution Logs -->
+                ${execSteps ? `
+                  <div style="margin-top:10px;">
+                    <div style="color:#64748b; font-size:10px; font-weight:600; margin-bottom:3px;">⏱️ Chronological Execution Steps:</div>
+                    <pre style="background:#020617; color:#38bdf8; padding:8px; border-radius:4px; max-height:140px; overflow-y:auto; font-size:10px; font-family:monospace; margin:0;">${execSteps}</pre>
+                  </div>
+                ` : ""}
+
+                <!-- Raw JSON Inspector -->
+                <details style="margin-top:8px;">
+                  <summary style="cursor:pointer; color:#64748b; font-size:10px;">📦 Raw Iteration Traces (JSON)</summary>
+                  <pre style="background:#020617; color:#cbd5e1; padding:8px; border-radius:4px; max-height:180px; overflow-y:auto; font-size:10px; font-family:monospace; margin-top:4px;">${tracesJson}</pre>
+                </details>
+              </div>
+            </details>
+          `;
+        }
+
         botDiv.innerHTML = `
           <div class="vprof-msg-avatar"><img src="/static/v_logo.jpg" alt="V" class="vprof-avatar-img"></div>
-          <div class="vprof-msg-bubble">${replyHtml}</div>
+          <div class="vprof-msg-bubble">
+            ${replyHtml}
+            ${extraHtml}
+          </div>
         `;
         container.appendChild(botDiv);
       }
@@ -3551,3 +3734,32 @@ async function deployForwardSignals() {
     syncActiveSymbolContext();
   }
 })();
+
+
+window.toggleHeadlineIntel = function(id) {
+  const el = document.getElementById(id);
+  const ch = document.getElementById(id + '-chevron');
+  if (!el) return;
+  const isHidden = window.getComputedStyle(el).display === 'none';
+  if (isHidden) {
+    el.style.display = 'block';
+    if (ch) ch.textContent = '▲ COLLAPSE';
+  } else {
+    el.style.display = 'none';
+    if (ch) ch.textContent = '▼ ANALYSIS';
+  }
+};
+
+window.toggleDashNewsIntel = function(id) {
+  const el = document.getElementById(id);
+  const ch = document.getElementById(id + '-chevron');
+  if (!el) return;
+  const isHidden = window.getComputedStyle(el).display === 'none';
+  if (isHidden) {
+    el.style.display = 'block';
+    if (ch) ch.textContent = '▲ COLLAPSE';
+  } else {
+    el.style.display = 'none';
+    if (ch) ch.textContent = '▼ ANALYSIS';
+  }
+};

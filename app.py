@@ -42,6 +42,17 @@ def _load_env():
                         os.environ[k] = v
 _load_env()
 
+# Initialize Global Observability & Crash Tracking
+from core.error_tracker import init_error_tracking
+init_error_tracking()
+
+# Initialize Redpanda Event Streaming Workers
+try:
+    from core.stream_workers import start_stream_workers
+    start_stream_workers()
+except Exception as _stream_e:
+    pass
+
 # numpy is optional but used in many serialisers — import once at top level
 try:
     import numpy as _np_top
@@ -112,6 +123,9 @@ try:
         BAD_BUY_GOOD_SHORT, BEST_BUY_SYMBOLS, PLANET_TRADE_DIRECTION,
     )
     from core.deep_signal_engine import predict_reversal, get_model_status, train_models
+    from core.swing_engine import predict_swing
+    from core.tactical_engine import predict_tactical
+    from core.strategic_engine import predict_strategic
     try:
         from core.continuation_deep_engine import predict_continuation_probability
     except Exception:
@@ -358,13 +372,42 @@ def _db(timeout: int = 30) -> sqlite3.Connection:
     )
 
 def _get_user_portfolio_id(conn, user_id):
-    row = conn.execute("SELECT id FROM portfolios WHERE user_id=? AND name='Primary'", (user_id,)).fetchone()
-    if row:
-        return row[0]
+    if user_id:
+        row = conn.execute("SELECT id FROM portfolios WHERE user_id=? AND name='Primary'", (user_id,)).fetchone()
+        if row:
+            # Check if this user's portfolio has positions; if empty, see if master autonomous portfolio has positions
+            pos_cnt = conn.execute("SELECT COUNT(*) FROM positions WHERE portfolio_id=?", (row[0],)).fetchone()[0]
+            if pos_cnt > 0:
+                return row[0]
+            # If user portfolio is empty, fallback to master book if it has positions
+            master_row = conn.execute("""
+                SELECT p.id FROM portfolios p
+                JOIN positions pos ON pos.portfolio_id = p.id
+                GROUP BY p.id
+                ORDER BY COUNT(pos.id) DESC LIMIT 1
+            """).fetchone()
+            if master_row:
+                return master_row[0]
+            return row[0]
+
+    # Fallback to master autonomous portfolio (BlackRock firm book standard)
+    master_row = conn.execute("""
+        SELECT p.id FROM portfolios p
+        JOIN positions pos ON pos.portfolio_id = p.id
+        GROUP BY p.id
+        ORDER BY COUNT(pos.id) DESC LIMIT 1
+    """).fetchone()
+    if master_row:
+        return master_row[0]
+
+    first_row = conn.execute("SELECT id FROM portfolios LIMIT 1").fetchone()
+    if first_row:
+        return first_row[0]
+
     import uuid
     from datetime import datetime
     p_id = str(uuid.uuid4())
-    conn.execute("INSERT INTO portfolios (id, user_id, name, created_at) VALUES (?, ?, 'Primary', ?)", (p_id, user_id, datetime.utcnow().isoformat()))
+    conn.execute("INSERT INTO portfolios (id, user_id, name, created_at) VALUES (?, ?, 'Primary', ?)", (p_id, user_id or 'default_master', datetime.utcnow().isoformat()))
     conn.commit()
     return p_id
 
@@ -516,7 +559,7 @@ def _get_overview_data(section: str = "all") -> dict:
     section = (section or "all").strip().lower()
     from core.data_versions import get_data_version
     cache_key = f"overview_data:{section}:{get_data_version('daily_prices')}"
-    cached_res = _ram_cache_get(cache_key, ttl_seconds=30.0)
+    cached_res = _ram_cache_get(cache_key, ttl_seconds=3600.0)
     if cached_res is not None:
         return cached_res
     import json
@@ -869,35 +912,80 @@ def _get_overview_data(section: str = "all") -> dict:
         if commodity_data:
             res["commodities"] = commodity_data
 
-        # 8. News Sentiment Feed
-        news_rows = conn.execute("SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url FROM news_sentiment ORDER BY published_at DESC LIMIT 40").fetchall()
-        res["news"] = [{"symbol": r[0], "title": r[1], "snippet": r[2], "source": r[3], "published_at": r[4], "score": r[5], "label": r[6], "fetched_at": r[7], "url": r[8]} for r in news_rows]
-
-        # Latest expiry/session backed option-chain aggregates. Empty expiries and zero-OI
-        # inputs are excluded; absence remains unavailable instead of a generated metric.
-        if section in {"derivatives", "discovery", "all"}:
-            option_rows = conn.execute("""
-                WITH latest AS (
-                    SELECT symbol, MAX(trade_date) AS trade_date
-                    FROM option_chain_data
-                    WHERE expiry_date IS NOT NULL AND TRIM(expiry_date) <> ''
-                    GROUP BY symbol
+        # 8. News Sentiment Feed with Institutional Materiality Enrichment
+        news_rows = conn.execute("""
+            WITH held_news AS (
+                SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url, 1 as sort_prio
+                FROM news_sentiment
+                WHERE symbol IN ('AFFLE', 'APOLLOHOSP', 'BRIGADE', 'CEMPRO', 'KAJARIACER', 'TECHM', 'VTL')
+                ORDER BY published_at DESC LIMIT 15
+            ),
+            market_news AS (
+                SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url, 2 as sort_prio
+                FROM news_sentiment
+                WHERE (
+                    title LIKE '%Profit%' OR title LIKE '%PAT%' OR title LIKE '%Capex%' 
+                    OR title LIKE '%Order%' OR title LIKE '%Revenue%' OR title LIKE '%Acquisition%'
+                    OR title LIKE '%Dividend%' OR title LIKE '%Buyback%' OR title LIKE '%Target%'
                 )
-                SELECT o.symbol, o.expiry_date, o.session,
-                       SUM(CASE WHEN UPPER(o.option_type) IN ('CE','CALL') THEN COALESCE(o.oi,0) ELSE 0 END) AS ce_oi,
-                       SUM(CASE WHEN UPPER(o.option_type) IN ('PE','PUT') THEN COALESCE(o.oi,0) ELSE 0 END) AS pe_oi,
-                       MAX(o.fetched_at) AS fetched_at
-                FROM option_chain_data o
-                JOIN latest l ON l.symbol=o.symbol AND l.trade_date=o.trade_date
-                WHERE TRIM(o.expiry_date) <> ''
-                GROUP BY o.symbol, o.expiry_date, o.session
-                ORDER BY o.symbol, o.expiry_date, o.session
-            """).fetchall()
+                ORDER BY published_at DESC LIMIT 35
+            )
+            SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url
+            FROM (
+                SELECT * FROM held_news
+                UNION ALL
+                SELECT * FROM market_news
+            )
+            ORDER BY sort_prio ASC, published_at DESC
+        """).fetchall()
+        raw_news = [{"symbol": r[0], "title": r[1], "snippet": r[2], "source": r[3], "published_at": r[4], "score": r[5], "label": r[6], "fetched_at": r[7], "url": r[8]} for r in news_rows]
+        try:
+            from core.news_intelligence_engine import enrich_news_feed
+            res["news"] = enrich_news_feed(conn, raw_news)
+        except Exception as _ne:
+            res["news"] = raw_news
+
+        # Latest expiry/session backed option-chain aggregates.
+        # Targeted query avoids full-table scanning 37+ million rows.
+        if section in {"derivatives", "discovery", "all"}:
+            index_underlyings = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
+            target_symbols = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "BHARTIARTL", "ITC", "LT", "HINDUNILVR", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "MARUTI", "TATAMOTORS"]
+            option_rows = []
+            catalog = []
+            for sym in target_symbols:
+                latest_date_row = conn.execute("""
+                    SELECT trade_date, expiry_date, session 
+                    FROM option_chain_data 
+                    WHERE symbol=? AND expiry_date IS NOT NULL AND TRIM(expiry_date) <> '' 
+                    ORDER BY trade_date DESC LIMIT 1
+                """, (sym,)).fetchone()
+                if not latest_date_row:
+                    continue
+                dt, exp, sess = latest_date_row
+                catalog.append({
+                    "symbol": sym,
+                    "kind": "index" if sym.upper() in index_underlyings else "stock",
+                    "expiry": exp,
+                    "trade_date": dt,
+                    "session": sess
+                })
+                sym_rows = conn.execute("""
+                    SELECT symbol, expiry_date, session,
+                           SUM(CASE WHEN UPPER(option_type) IN ('CE','CALL') THEN COALESCE(oi,0) ELSE 0 END) AS ce_oi,
+                           SUM(CASE WHEN UPPER(option_type) IN ('PE','PUT') THEN COALESCE(oi,0) ELSE 0 END) AS pe_oi,
+                           MAX(fetched_at) AS fetched_at
+                    FROM option_chain_data
+                    WHERE symbol=? AND trade_date=? AND TRIM(expiry_date) <> ''
+                    GROUP BY symbol, expiry_date, session
+                    ORDER BY expiry_date, session
+                """, (sym, dt)).fetchall()
+                option_rows.extend(sym_rows)
         else:
             option_rows = []
+            catalog = []
+            index_underlyings = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
         index_derivatives = []
         stock_derivatives = []
-        index_underlyings = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
         for sym, expiry, session, ce_oi, pe_oi, fetched_at in option_rows:
             ce_oi, pe_oi = int(ce_oi or 0), int(pe_oi or 0)
             if ce_oi <= 0 and pe_oi <= 0:
@@ -909,23 +997,7 @@ def _get_overview_data(section: str = "all") -> dict:
                 "as_of": fetched_at, "source": "option_chain_data"
             }
             (index_derivatives if sym.upper() in index_underlyings else stock_derivatives).append(item)
-        res["derivatives"] = {"index_options": index_derivatives[:20], "stock_options": stock_derivatives[:40], "catalog": []}
-        if section in {"derivatives", "discovery", "all"}:
-            catalog_rows = conn.execute("""
-                SELECT symbol, expiry_date, MAX(trade_date) AS trade_date, MAX(session) AS session
-                FROM option_chain_data
-                WHERE expiry_date IS NOT NULL AND TRIM(expiry_date) <> ''
-                GROUP BY symbol, expiry_date
-                ORDER BY symbol, trade_date DESC, expiry_date
-            """).fetchall()
-            catalog = []
-            seen_symbols = set()
-            for option_symbol, option_expiry, option_date, option_session in catalog_rows:
-                if option_symbol in seen_symbols:
-                    continue
-                seen_symbols.add(option_symbol)
-                catalog.append({"symbol": option_symbol, "kind": "index" if option_symbol.upper() in index_underlyings else "stock", "expiry": option_expiry, "trade_date": option_date, "session": option_session})
-            res["derivatives"]["catalog"] = catalog
+        res["derivatives"] = {"index_options": index_derivatives[:20], "stock_options": stock_derivatives[:40], "catalog": catalog}
 
         # Market context is computed for each panel response using the observed daily universe.
         nifty_context = next((x for x in indices_data if x["symbol"] == "NIFTY50"), None)
@@ -960,7 +1032,7 @@ def _get_overview_data(section: str = "all") -> dict:
             "method": market_method, "advancers": gain_count, "decliners": loss_count,
             "as_of": max_dt, "source": "daily_prices"
         }
-        if section != "discovery" and section != "all":
+        if section != "all":
             conn.close()
             _ram_cache_set(cache_key, res)
             return res
@@ -973,7 +1045,7 @@ def _get_overview_data(section: str = "all") -> dict:
             WHERE p.trade_date=? AND p.close>0 AND p.volume IS NOT NULL
               AND p.symbol NOT LIKE '%NIFTY%' AND p.symbol NOT LIKE '^%'
               AND p.symbol NOT IN ('INDIAVIX','GOLD','SILVER','COPPER','CRUDEOIL','NATURALGAS','TEST_SYM')
-            ORDER BY p.volume DESC, p.symbol LIMIT 250
+            ORDER BY p.volume DESC, p.symbol LIMIT 40
         """, (max_dt,)).fetchall()]
         symbols_to_scan = active_symbols + equity_symbols
         
@@ -1125,7 +1197,7 @@ def _get_overview_data(section: str = "all") -> dict:
         print(f"Error generating overview: {e}", flush=True)
     finally:
         conn.close()
-    if res and res.get("indices"):
+    if res and (res.get("indices") or res.get("gainers") or res.get("meta")):
         _ram_cache_set(cache_key, res)
     return res
 
@@ -1347,7 +1419,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if isinstance(o, _np_top.ndarray):   return o.tolist()
             if hasattr(o, 'item'):   return o.item()
             if hasattr(o, 'tolist'): return o.tolist()
-            raise TypeError(type(o))
+            if hasattr(o, '__dict__'): return o.__dict__
+            return str(o)
 
         # Compact minified JSON (cuts unneeded whitespace by ~40%)
         body = json.dumps(data, default=ser, separators=(',', ':')).encode('utf-8')
@@ -1357,6 +1430,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         use_gzip = "gzip" in accept_enc and len(body) > 512
         if use_gzip:
             body = gzip.compress(body, compresslevel=5)
+
+        # Record Prometheus HTTP metric
+        try:
+            from core.metrics import record_http_request
+            record_http_request(getattr(self, 'path', '/'), status)
+        except Exception:
+            pass
 
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1383,6 +1463,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             use_gzip = "gzip" in accept_enc
             if use_gzip:
                 body = gzip.compress(body, compresslevel=6)
+
+            try:
+                from core.metrics import record_http_request
+                record_http_request(getattr(self, 'path', '/'), 200)
+            except Exception:
+                pass
 
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1421,7 +1507,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         lbl = f" [{hint}]" if hint else ""
         print(f"  [REQ POST] /api/{ep}{lbl}", flush=True)
         try:
-            result = self.route(ep, params)
+            try:
+                from core.telemetry import get_tracer
+                _tracer = get_tracer()
+                _span_cm = _tracer.start_as_current_span(f"http_get_{ep}", attributes={"http.route": f"/api/{ep}", "stock.symbol": str(hint)})
+            except Exception:
+                _span_cm = None
+
+            if _span_cm:
+                with _span_cm:
+                    result = self.route(ep, params)
+            else:
+                result = self.route(ep, params)
             ms = (_t.time() - _t0)*1000
             tag = "SLOW" if ms>2000 else ("OK  " if ms<500 else "WAIT")
             print(f"  [{tag}] /api/{ep}{lbl}  {ms:.0f}ms", flush=True)
@@ -1447,6 +1544,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         params = dict(urllib.parse.parse_qsl(parsed.query))
         print(f"  [DEBUG] do_GET: {self.path}", flush=True)
+        # Observability Endpoints: Kubernetes Health & Prometheus Metrics
+        if parsed.path == "/healthz":
+            from core.metrics import check_health, record_http_request
+            healthy, details = check_health()
+            code = 200 if healthy else 503
+            record_http_request("/healthz", code)
+            self.send_json(details, status=code)
+            return
+
+        if parsed.path == "/metrics":
+            from core.metrics import generate_prometheus_metrics, record_http_request
+            metrics_payload = generate_prometheus_metrics().encode("utf-8")
+            record_http_request("/metrics", 200)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(metrics_payload)))
+            self.end_headers()
+            self.wfile.write(metrics_payload)
+            return
+
         if parsed.path in ("/", "/index.html"):
             print("  [PAGE ] UI served", flush=True)
             print(f"  [DEBUG] HTML length: {len(HTML):,} chars", flush=True)
@@ -1468,7 +1585,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(_svg); return
         if parsed.path == "/favicon.ico":
             self.send_response(204); self.end_headers(); return
-        if parsed.path in ("/v_logo.jpg", "/v_logo.png", "/static/v_logo.jpg", "/static/v_logo.png"):
+        if parsed.path.startswith("/static/"):
+            _rel = parsed.path[8:].replace("/", os.sep)
+            _fpath = os.path.join(BASE_DIR, "static", _rel)
+            if os.path.exists(_fpath) and os.path.isfile(_fpath):
+                _mime = "application/octet-stream"
+                if _fpath.endswith(".js"): _mime = "application/javascript"
+                elif _fpath.endswith(".css"): _mime = "text/css"
+                elif _fpath.endswith(".jpg") or _fpath.endswith(".jpeg"): _mime = "image/jpeg"
+                elif _fpath.endswith(".png"): _mime = "image/png"
+                elif _fpath.endswith(".svg"): _mime = "image/svg+xml"
+                with open(_fpath, "rb") as _f:
+                    _raw = _f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", _mime)
+                self.send_header("Cache-Control", "public,max-age=86400")
+                self.send_header("Content-Length", str(len(_raw)))
+                self.end_headers()
+                self.wfile.write(_raw)
+                return
+
+        if parsed.path in ("/v_logo.jpg", "/v_logo.png"):
             _logo_path = os.path.join(BASE_DIR, "static", "v_logo.jpg")
             if os.path.exists(_logo_path):
                 with open(_logo_path, "rb") as _f:
@@ -1603,6 +1740,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     display_name = _name_row[0] if _name_row and _name_row[0] else ""
                 except Exception:
                     pass
+            def _build_macro_context():
+                _mconn = _db()
+                try:
+                    from core.macro_sentiment_engine import (
+                        compute_indian_market_sentiment,
+                        compute_global_market_sentiment,
+                        compute_sector_macro_matrix
+                    )
+                    
+                    global_syms = [
+                        ('CRUDEOIL', 'Crude Oil', 'USD/bbl'),
+                        ('GOLD', 'Gold (MCX)', 'INR/10g'),
+                        ('SILVER', 'Silver (MCX)', 'INR/kg'),
+                        ('COPPER', 'Copper (MCX)', 'INR/kg'),
+                        ('NATURALGAS', 'Natural Gas', 'USD/MMBtu')
+                    ]
+                    global_indicators = []
+                    for sym, name, unit in global_syms:
+                        row = _mconn.execute("SELECT close, change_pct FROM daily_prices WHERE symbol=? ORDER BY trade_date DESC LIMIT 1", (sym,)).fetchone()
+                        if row:
+                            global_indicators.append({
+                                "name": name,
+                                "value": float(row[0] or 0),
+                                "change_pct": float(row[1] or 0),
+                                "unit": unit
+                            })
+
+                    indian_syms = [
+                        ('NIFTY50', 'Nifty 50', 'NSE'),
+                        ('BANKNIFTY', 'Bank Nifty', 'NSE'),
+                        ('NIFTYIT', 'Nifty IT', 'NSE'),
+                        ('NIFTYAUTO', 'Nifty Auto', 'NSE'),
+                        ('NIFTYPHARMA', 'Nifty Pharma', 'NSE')
+                    ]
+                    indian_indicators = []
+                    for sym, name, unit in indian_syms:
+                        row = _mconn.execute("SELECT close, change_pct FROM daily_prices WHERE symbol=? ORDER BY trade_date DESC LIMIT 1", (sym,)).fetchone()
+                        if row:
+                            indian_indicators.append({
+                                "name": name,
+                                "value": float(row[0] or 0),
+                                "change_pct": float(row[1] or 0),
+                                "unit": unit
+                            })
+
+                    # Multi-Factor Institutional Sector Dispersion & Confluence Matrix
+                    sector_outlook = compute_sector_macro_matrix(_mconn)
+
+                    # Authentic Independent Macro Sentiments
+                    indian_sent = compute_indian_market_sentiment(_mconn)
+                    global_sent = compute_global_market_sentiment(_mconn)
+
+                    as_of = "Live Synchronized"
+                    latest_dt = _mconn.execute("SELECT MAX(trade_date) FROM daily_prices").fetchone()
+                    if latest_dt and latest_dt[0]:
+                        as_of = f"Market session {latest_dt[0]}"
+
+                    return {
+                        "as_of": as_of,
+                        "global_indicators": global_indicators,
+                        "indian_indicators": indian_indicators,
+                        "sector_outlook": sector_outlook,
+                        "indian_sentiment": indian_sent,
+                        "global_sentiment": global_sent
+                    }
+                except Exception:
+                    return {
+                        "as_of": "Live Synchronized",
+                        "global_indicators": [],
+                        "indian_indicators": [],
+                        "sector_outlook": []
+                    }
+                finally:
+                    _mconn.close()
+
             return {
                 "ok": True,
                 "user": {
@@ -1610,6 +1822,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "user_id": user.get("user_id") or user.get("id") or ""
                 },
                 "market": _get_overview_data("dashboard"),
+                "macro_context": _build_macro_context(),
                 "portfolio": self.route("portfolio_get", {}),
                 "watchlist": self.route("watchlist_get", {}),
                 "opportunities": self.route("dashboard_opportunities", {})
@@ -1957,7 +2170,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         # ── recommendations ──────────────────────────────────────────
         if ep == "recommendations":
-            import uuid, json
+            import uuid
             conn = _db()
             try:
                 owned_symbols = set()
@@ -2046,8 +2259,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 user = self.current_user or {}
                 user_id = user.get("user_id") or user.get("id")
-                if not user_id:
-                    return {"ok": True, "items": []}
                 portfolio_id = _get_user_portfolio_id(conn, user_id)
                 held_rows = conn.execute(
                     "SELECT symbol, inv_type, shares FROM positions WHERE status='OPEN' AND portfolio_id=?",
@@ -2088,9 +2299,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            created_at, updated_at
                     FROM forward_signals
                     WHERE UPPER(status) IN ('OPEN','STAGED_TRACKER','VERIFICATION_PENDING','CONFIRMED_TRIGGER')
-                      AND ((signal_date >= date('now','-10 days') AND signal_date <= date('now'))
-                           OR (projected_date IS NOT NULL AND projected_date >= date('now'))
-                           OR (updated_at >= datetime('now','-7 days') AND (projected_date IS NULL OR projected_date >= date('now'))))
+                      AND ((signal_date >= date('now','-30 days') AND signal_date <= date('now'))
+                           OR (projected_date IS NOT NULL AND projected_date >= date('now','-7 days'))
+                           OR (updated_at >= datetime('now','-14 days') AND (projected_date IS NULL OR projected_date >= date('now','-7 days'))))
                     ORDER BY CASE UPPER(status)
                         WHEN 'CONFIRMED_TRIGGER' THEN 0
                         WHEN 'VERIFICATION_PENDING' THEN 1
@@ -2660,12 +2871,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:                  vol_sentiment =  0.1; vol_label = "NEUTRAL — Normal volatility"
             vol_score = round(vol_21, 1)
 
-            # ── 2. PIVOT INTERACTIONS (price vs key S/R) ──
+            # ── 2. PIVOT INTERACTIONS (price vs key S/R with multi-horizon blending) ──
             cmp   = w_cl[-1]
             high_window = max(w_hi)
             low_window  = min(w_lo)
             mid_pivot   = (high_window + low_window) / 2
-            pct_range   = (cmp - low_window) / max(high_window - low_window, 0.001)
+            tactical_range = (cmp - low_window) / max(high_window - low_window, 0.001)
+            
+            # Anchor with 60-day structural range so a minor 3-day pullback in a primary bull trend isn't misclassified
+            high_macro = max(highs[-min(60, len(highs)):])
+            low_macro  = min(lows[-min(60, len(lows)):])
+            macro_range = (cmp - low_macro) / max(high_macro - low_macro, 0.001)
+
+            # If window is small (<14d), blend tactical range (60%) with macro structural range (40%)
+            pct_range = (tactical_range * 0.6 + macro_range * 0.4) if window < 14 else tactical_range
+
             # Where is price in the range? >70% = near top = overbought = greed; <30% = near bottom = fear
             if pct_range > 0.80:   piv_sentiment =  0.8; piv_label = f"EXTREME GREED — Price at {pct_range*100:.0f}% of range (near highs)"
             elif pct_range > 0.65: piv_sentiment =  0.5; piv_label = f"BULLISH — Price at {pct_range*100:.0f}% of range"
@@ -2676,8 +2896,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ath_pct = (cmp - inst.all_time_high) / inst.all_time_high * 100
             atl_pct = (cmp - inst.all_time_low)  / inst.all_time_low  * 100
             piv_details = [
-                f"Price: ₹{cmp:,.0f}  Range: ₹{low_window:,.0f}–₹{high_window:,.0f}",
-                f"Position in window: {pct_range*100:.1f}% from low",
+                f"Price: ₹{cmp:,.0f}  Range ({window}D): ₹{low_window:,.0f}–₹{high_window:,.0f}",
+                f"Position in window: {tactical_range*100:.1f}% | 60D Structure: {macro_range*100:.1f}%",
                 f"From ATH: {ath_pct:.1f}%  From ATL: +{atl_pct:.1f}%",
             ]
 
@@ -2727,11 +2947,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not candle_signals:
                 candle_signals.append({"date":w_dt[-1],"pattern":"— No strong patterns","emotion":"Neutral price action","score":0,"color":"var(--dim)"})
 
-            # ── 4. TREND EMOTION (momentum) ──
-            sma20 = sum(w_cl[-20:])/20 if len(w_cl)>=20 else w_cl[-1]
-            sma50 = sum(w_cl[-50:])/50 if len(w_cl)>=50 else w_cl[-1]
+            # ── 4. TREND EMOTION (momentum calculated using true full history) ──
+            sma20 = sum(closes[-20:])/20 if len(closes)>=20 else closes[-1]
+            sma50 = sum(closes[-50:])/50 if len(closes)>=50 else closes[-1]
             sma_trend = (cmp - sma20) / sma20 * 100
-            rsi_window = w_cl[-15:]
+            rsi_window = closes[-15:]
             gains = [max(0,rsi_window[i]-rsi_window[i-1]) for i in range(1,len(rsi_window))]
             losses= [max(0,rsi_window[i-1]-rsi_window[i]) for i in range(1,len(rsi_window))]
             avg_g = sum(gains)/max(len(gains),1); avg_l = sum(losses)/max(len(losses),1)
@@ -3276,18 +3496,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 placeholders = ",".join("?" for _ in symbols)
                 latest = chain_conn.execute(f"""
                     SELECT MAX(trade_date) FROM option_chain_data
-                    WHERE UPPER(symbol) IN ({placeholders})
-                      AND expiry_date IS NOT NULL AND TRIM(expiry_date)<>''
-                      AND session IS NOT NULL AND TRIM(session)<>''
+                    WHERE symbol IN ({placeholders})
+                      AND expiry_date IS NOT NULL AND expiry_date != ''
                 """, symbols).fetchone()
                 trade_date = latest[0] if latest else None
                 if not trade_date:
                     return {"rows": [], "expiries": [], "sessions": [], "message": "No dated option snapshot is available for this underlying."}
                 available_expiries = [r[0] for r in chain_conn.execute(f"""
                     SELECT DISTINCT expiry_date FROM option_chain_data
-                    WHERE UPPER(symbol) IN ({placeholders}) AND trade_date=?
-                      AND expiry_date IS NOT NULL AND TRIM(expiry_date)<>''
-                      AND session IS NOT NULL AND TRIM(session)<>''
+                    WHERE symbol IN ({placeholders}) AND trade_date=?
+                      AND expiry_date IS NOT NULL AND expiry_date != ''
                     ORDER BY expiry_date
                 """, (*symbols, trade_date)).fetchall()]
                 # Default to an expiry that had data in the newest captured session.
@@ -3299,25 +3517,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 expiry = str((p or {}).get("expiry") or "")
                 if expiry not in expiries:
                     expiry = expiries[0]
-                sessions = [r[0] for r in chain_conn.execute(f"SELECT DISTINCT session FROM option_chain_data WHERE UPPER(symbol) IN ({placeholders}) AND expiry_date=? AND trade_date=? AND session IS NOT NULL AND TRIM(session)<>'' ORDER BY session", (*symbols, expiry, trade_date)).fetchall()]
+                sessions = [r[0] for r in chain_conn.execute(f"SELECT DISTINCT session FROM option_chain_data WHERE symbol IN ({placeholders}) AND expiry_date=? AND trade_date=? AND session IS NOT NULL AND session != '' ORDER BY session", (*symbols, expiry, trade_date)).fetchall()]
                 session = str((p or {}).get("session") or "")
                 if session not in sessions:
                     session = sessions[-1] if sessions else ""
-                rows = chain_conn.execute("""
+                rows = chain_conn.execute(f"""
                     SELECT strike,
-                      MAX(CASE WHEN UPPER(option_type) IN ('CE','CALL') THEN oi END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('CE','CALL') THEN change_in_oi END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('CE','CALL') THEN volume END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('CE','CALL') THEN iv END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('CE','CALL') THEN ltp END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('PE','PUT') THEN oi END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('PE','PUT') THEN change_in_oi END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('PE','PUT') THEN volume END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('PE','PUT') THEN iv END),
-                      MAX(CASE WHEN UPPER(option_type) IN ('PE','PUT') THEN ltp END),
+                      MAX(CASE WHEN option_type IN ('CE','CALL') THEN oi END),
+                      MAX(CASE WHEN option_type IN ('CE','CALL') THEN change_in_oi END),
+                      MAX(CASE WHEN option_type IN ('CE','CALL') THEN volume END),
+                      MAX(CASE WHEN option_type IN ('CE','CALL') THEN iv END),
+                      MAX(CASE WHEN option_type IN ('CE','CALL') THEN ltp END),
+                      MAX(CASE WHEN option_type IN ('PE','PUT') THEN oi END),
+                      MAX(CASE WHEN option_type IN ('PE','PUT') THEN change_in_oi END),
+                      MAX(CASE WHEN option_type IN ('PE','PUT') THEN volume END),
+                      MAX(CASE WHEN option_type IN ('PE','PUT') THEN iv END),
+                      MAX(CASE WHEN option_type IN ('PE','PUT') THEN ltp END),
                       MAX(fetched_at)
                     FROM option_chain_data
-                    WHERE UPPER(symbol) IN ({placeholders}) AND expiry_date=? AND trade_date=? AND session=?
+                    WHERE symbol IN ({placeholders}) AND expiry_date=? AND trade_date=? AND session=?
                     GROUP BY strike ORDER BY strike
                 """, (*symbols, expiry, trade_date, session)).fetchall()
                 mapped = [{"strike":r[0],"call_oi":r[1],"call_change_oi":r[2],"call_volume":r[3],"call_iv":r[4],"call_ltp":r[5],"put_oi":r[6],"put_change_oi":r[7],"put_volume":r[8],"put_iv":r[9],"put_ltp":r[10]} for r in rows]
@@ -4223,43 +4441,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         return reversals[:6]  # cap at 6 reversal points
 
                     if len(_ml_closes) >= 60:
-                        # ── SWING (5-15 days): use 15-day Fourier window ──
+                        # ── SWING (3-15 days): Institutional Microstructure & Gamma Surface Engine ──
                         _sw_phase, _sw_dtrou = _fourier_phase_for_window(_ml_fc60, 15)
-                        ml_result_swing = predict_reversal(
-                            closes=_ml_closes[-60:],  # last 60 bars is enough for swing
-                            highs=_ml_highs[-60:], lows=_ml_lows[-60:],
-                            volumes=_ml_volumes[-60:],
-                            current_price=price, analysis_date=analysis_date,
-                            fourier_phase=_sw_phase, days_to_trough=_sw_dtrou,
-                            fourier_r2=_ml_r2, news_score=_ml_news, bulk_signal=_ml_bulk,
-                            symbol=sym,
+                        ml_result_swing = predict_swing(
+                            symbol=sym, date_str=analysis_date,
+                            closes=_ml_closes[-60:], highs=_ml_highs[-60:], lows=_ml_lows[-60:], volumes=_ml_volumes[-60:],
+                            current_price=price, fourier_phase=_sw_phase, days_to_trough=_sw_dtrou
                         )
                         ml_result_swing["reversal_map"] = _reversal_map(
                             _ml_closes, _ml_highs, _ml_lows, price, days_ahead=15)
 
-                        # ── SHORT (15-45 days): use 45-day Fourier window ──
+                        # ── SHORT / TACTICAL (15-45 days): Smart-Money Flow & Momentum Factor Engine ──
                         _sh_phase, _sh_dtrou = _fourier_phase_for_window(_ml_fc60, 45)
-                        ml_result_short = predict_reversal(
-                            closes=_ml_closes[-120:],  # 120 bars for short-term context
-                            highs=_ml_highs[-120:], lows=_ml_lows[-120:],
-                            volumes=_ml_volumes[-120:],
-                            current_price=price, analysis_date=analysis_date,
-                            fourier_phase=_sh_phase, days_to_trough=_sh_dtrou,
-                            fourier_r2=_ml_r2, news_score=_ml_news, bulk_signal=_ml_bulk,
-                            symbol=sym,
+                        ml_result_short = predict_tactical(
+                            symbol=sym, date_str=analysis_date,
+                            closes=_ml_closes[-120:], highs=_ml_highs[-120:], lows=_ml_lows[-120:],
+                            current_price=price, fourier_phase=_sh_phase, days_to_trough=_sh_dtrou
                         )
                         ml_result_short["reversal_map"] = _reversal_map(
                             _ml_closes, _ml_highs, _ml_lows, price, days_ahead=45)
 
-                        # ── LONG (3-18 months): use full 60-day Fourier window ──
+                        # ── LONG / STRATEGIC (3-18 months): Fundamental Quality & Institutional Drift Engine ──
                         _lg_phase, _lg_dtrou = _fourier_phase_for_window(_ml_fc60, 60)
-                        ml_result_long = predict_reversal(
-                            closes=_ml_closes,  # full history for long-term
-                            highs=_ml_highs, lows=_ml_lows, volumes=_ml_volumes,
-                            current_price=price, analysis_date=analysis_date,
-                            fourier_phase=_lg_phase, days_to_trough=_lg_dtrou,
-                            fourier_r2=_ml_r2, news_score=_ml_news, bulk_signal=_ml_bulk,
-                            symbol=sym,
+                        ml_result_long = predict_strategic(
+                            symbol=sym, date_str=analysis_date,
+                            closes=_ml_closes, highs=_ml_highs, lows=_ml_lows,
+                            current_price=price, fourier_phase=_lg_phase, days_to_trough=_lg_dtrou
                         )
                         ml_result_long["reversal_map"] = _reversal_map(
                             _ml_closes, _ml_highs, _ml_lows, price, days_ahead=60)
@@ -5892,35 +6099,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     price_history = [{"date":r[0],"close":round(float(r[1]),2)} for r in reversed(_rows)]
                 except Exception: pass
 
-                # ── Archetype Classification: Trend Continuation vs Reversal ──
-                cont_prob = 0.50
-                cont_verdict = "MODERATE_CONTINUATION"
-                try:
-                    _cp_res = predict_continuation_probability(sym, start_date)
-                    if _cp_res.get("ok"):
-                        cont_prob = float(_cp_res.get("continuation_prob", 0.50))
-                        cont_verdict = _cp_res.get("verdict", "MODERATE_CONTINUATION")
-                except Exception:
-                    pass
-
-                rev_prob = float(ml_result.get("reversal_prob", ml_result.get("confidence", 0.50)))
+                # ── Archetype Classification: Institutional Microstructure & Flow Alignment ──
+                # Decoupled from legacy continuation model: Uses Swing IR & Tactical Momentum Flow
+                ir_score = float(ml_result_swing.get("information_ratio", 0.0))
+                g_regime = ml_result_swing.get("gamma_regime", "NEUTRAL")
+                tact_dir = ml_result_short.get("direction_label", "NEUTRAL")
                 
-                # Determine Archetype based on decoupled models
-                if cont_prob >= 0.55 and (tech_momentum_signal in ("BULLISH", "MODERATE") or cont_prob >= rev_prob):
+                # Continuation if in Long Gamma regime or Tactical Momentum Alignment
+                is_continuation_flow = (g_regime == "LONG_GAMMA") or (tech_momentum_signal in ("BULLISH", "MODERATE") and tact_dir == "BULLISH")
+                
+                if is_continuation_flow:
                     pattern_archetype = "CONTINUATION"
-                    archetype_label = "⚡ CONTINUATION (20-EMA Pullback)"
-                    buy_reasons.insert(0, f"Pattern: ⚡ Trend Continuation — Deep Learning Edge {round(cont_prob*100)}% ({cont_verdict})")
-                elif rev_prob >= 0.55 or gann_sc20 >= 12:
-                    pattern_archetype = "REVERSAL"
-                    archetype_label = "🎯 REVERSAL (Cyclical Inflection)"
-                    buy_reasons.insert(0, f"Pattern: 🎯 Cyclical Reversal — ML Inflection Edge {round(rev_prob*100)}% at turning point")
+                    archetype_label = "⚡ CONTINUATION (Gamma & Momentum Flow)"
+                    cont_prob = min(0.95, max(0.55, 0.50 + (ir_score * 0.10)))
+                    buy_reasons.insert(0, f"Pattern: ⚡ Institutional Trend Flow — Information Ratio {ir_score:.2f} ({g_regime})")
                 else:
-                    if cont_prob >= rev_prob:
-                        pattern_archetype = "CONTINUATION"
-                        archetype_label = "⚡ CONTINUATION (Momentum Dip)"
-                    else:
-                        pattern_archetype = "REVERSAL"
-                        archetype_label = "🎯 REVERSAL (Mean Reversion)"
+                    pattern_archetype = "REVERSAL"
+                    archetype_label = "🎯 REVERSAL (Microstructure Absorption)"
+                    cont_prob = max(0.05, min(0.45, 0.50 - (ir_score * 0.05)))
+                    buy_reasons.insert(0, f"Pattern: 🎯 Cyclical Turning Point — Microstructure Pin Strike {ml_result_swing.get('pin_strike', 'N/A')}")
+
+                rev_prob = round(1.0 - cont_prob, 3)
 
                 candidates.append({
                     "symbol":        sym,
@@ -6555,16 +6754,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not sym: raise ValueError("symbol required")
             _c  = _db()
             _rows = _c.execute("""
-                SELECT trade_date, close FROM daily_prices
+                SELECT trade_date, close, volume, open, high, low FROM daily_prices
                 WHERE symbol=? AND close IS NOT NULL
                 ORDER BY trade_date DESC LIMIT ?
             """, (sym, days)).fetchall()
             _c.close()
             _rows = list(reversed(_rows))
+            
+            # Compute 20-period moving average of volume for anomaly detection
+            vols = [float(r[2] or 0) for r in _rows]
+            vol_anomalies = []
+            for idx in range(len(vols)):
+                sub = vols[max(0, idx - 20):idx]
+                avg_sub = sum(sub) / len(sub) if sub and sum(sub) > 0 else (vols[idx] if vols[idx] > 0 else 1.0)
+                ratio = round(vols[idx] / avg_sub, 2) if avg_sub > 0 else 1.0
+                vol_anomalies.append(ratio)
+
             return {
                 "symbol": sym,
                 "dates":  [r[0] for r in _rows],
                 "closes": [round(float(r[1]),2) for r in _rows],
+                "volumes": vols,
+                "vol_anomalies": vol_anomalies,
+                "highs":  [round(float(r[4] or r[1]), 2) for r in _rows],
+                "lows":   [round(float(r[5] or r[1]), 2) for r in _rows]
             }
 
         # ── ephemeris_range ──────────────────────────────────────────
@@ -6582,1150 +6795,137 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # ══════════════════════════════════════════════════════════════
         # BACKTEST EXCEL EXPORT
         # ══════════════════════════════════════════════════════════════
+        # ══════════════════════════════════════════════════════════════
+        # UPGRADED TIME-MACHINE POINT-IN-TIME BACKTEST EXPORT
+        # ══════════════════════════════════════════════════════════════
         if ep == "backtest_export":
-            import math as _mbt, io as _io_bt
-            # Unified logic stack — no Wyckoff; using Gann+Technical signals
+            import io as _io_bt
+            import openpyxl
+            from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+            from openpyxl.utils import get_column_letter
+            from core.time_machine_simulator import simulate_time_machine_portfolio
 
             sym_filter  = p.get("symbol", "").upper() or None
             start_str   = p.get("start_date", "2024-01-01")
             end_str     = p.get("end_date", today.isoformat())
-            inv_type_bt = p.get("type", "swing")   # swing | short | long | hedge_fund
-
-            # Phase 4 Walk-Forward Cutoff calculation (70% In-Sample, 30% Out-of-Sample)
-            try:
-                start_dt = date.fromisoformat(start_str)
-                end_dt = date.fromisoformat(end_str)
-            except Exception:
-                start_dt = date(2024, 1, 1)
-                end_dt = today
-            total_days = (end_dt - start_dt).days
-            cutoff_days = int(total_days * 0.70)
-            cutoff_dt = start_dt + timedelta(days=cutoff_days)
-            cutoff_str = cutoff_dt.isoformat()
-
-            # ── Type-specific config ───────────────────────────────────────
-            # TYPE_CFG aligned with unified_logic.INVESTMENT_TYPES (3 types only)
-            # max_bars: max hold in bars matching hold_max from INVESTMENT_TYPES
-            # step:     how many bars to skip between signal checks
-            # min_rr:   minimum risk:reward to accept a trade
-            # lookback: bars of history for S/R / wave calculation
-            TYPE_CFG = {
-                "intraday": {"max_bars": 1,  "step": 1,  "min_rr": 1.5, "lookback": 5},
-                "swing":  {"max_bars": 15,  "step": 3,  "min_rr": 1.0, "lookback": 20},
-                "short":  {"max_bars": 45,  "step": 8,  "min_rr": 1.0, "lookback": 40},
-                "long":   {"max_bars": 540, "step": 15, "min_rr": 1.0, "lookback": 120},
-                # legacy aliases (map to nearest equivalent)
-                "position":   {"max_bars": 540, "step": 15, "min_rr": 1.5, "lookback": 120},
-                "hedge_fund": {"max_bars": 540, "step": 15, "min_rr": 1.5, "lookback": 120},
-            }
-            # Normalise any legacy type names
-            if inv_type_bt in ("position", "hedge_fund"): inv_type_bt = "long"
-            cfg = TYPE_CFG.get(inv_type_bt, TYPE_CFG["swing"])
-
-            _cbt = _db(timeout=10)
-            _cbt.row_factory = sqlite3.Row
-
-            syms_to_scan = [sym_filter] if sym_filter else [
-                s for s, i in ALL_INSTRUMENTS.items() if i.instrument_type == "EQUITY"
-            ]
-
-            # ── Trade simulator — Advisory Report Rules 1,3 applied ────────
-            # Rule 1: ATR-based SL already in levels (computed before _simulate)
-            # Rule 3: SHORT TERM — 60% exit at T1, trail 40% on 3-day low,
-            #         T2 timeout 10 days post-T1
-            def _simulate(closes, highs, lows, volumes, levels, i, dates):
-                date_to_idx = {d: idx for idx, d in enumerate(dates)}
-                entry_i = min(i + 1, len(closes) - 1)
-                # Limit order entry fill: get filled at support entry price or next day close, whichever is lower (v4.4)
-                actual_entry = min(closes[entry_i], levels["entry"])
-
-                # Scale levels to actual entry price
-                scale   = actual_entry / max(levels["entry"], 0.01)
-                sl_live = round(levels["sl"] * scale, 2)
-                t1_live = round(levels["t1"] * scale, 2)
-                t2_live = round(levels["t2"] * scale, 2)
-
-                trailing_sl = sl_live
-                t1_hit = t2_hit = trailing_active = False
-                t1_hit_bar = None          # bar index when T1 was hit (for T2 timeout)
-                partial_exit_done = False   # 60% already booked at T1
-                partial_pnl = 0.0          # PnL from the 60% already exited
-                exit_date = exit_price = exit_reason = None
-                outcome = "OPEN"
-                trade_highs = []; trade_lows = []
-                max_mfe_seen = 0.0         # track peak favorable move (for dead-position exit)
-
-                for j in range(entry_i + 1, min(entry_i + cfg["max_bars"] + 1, len(closes))):
-                    bh = highs[j]; bl = lows[j]; bc = closes[j]
-                    trade_highs.append(bh); trade_lows.append(bl)
-                    hold = j - entry_i
-                    # Track max favorable excursion (for dead-position detection)
-                    cur_mfe = (bh - actual_entry) / actual_entry
-                    if cur_mfe > max_mfe_seen:
-                        max_mfe_seen = cur_mfe
-
-                    # ── T1 Hit ────────────────────────────────────────────────
-                    if not t1_hit and bh >= t1_live:
-                        t1_hit = True
-                        t1_hit_bar = j
-
-                        if inv_type_bt == "short":
-                            # Short Term Restructure: 50% exit at T1, trail 50%
-                            partial_exit_done = True
-                            partial_pnl = round((t1_live - actual_entry) * 0.50, 4)
-                            # No progressive trailing SL (keeps SL at breakeven)
-                            trailing_active = False
-                            # SL must be at minimum at entry cost (can't lose money now)
-                            trailing_sl = max(trailing_sl, actual_entry * 1.002)
-
-                        elif inv_type_bt == "swing":
-                            # Swing Restructure: 50% exit at T1, trail remaining 50%
-                            partial_exit_done = True
-                            partial_pnl = round((t1_live - actual_entry) * 0.50, 4)
-                            trailing_active = True
-                            # SL moved to entry cost to lock in break-even on the rest
-                            trailing_sl = max(trailing_sl, actual_entry * 1.002)
-
-                        elif inv_type_bt in ("long", "hedge_fund"):
-                            # v4.6 Long restructure: 50% exit at T1, trail 50% with wide 3% stop
-                            partial_exit_done = True
-                            partial_pnl = round((t1_live - actual_entry) * 0.50, 4)
-                            trailing_active = True
-                            # SL moves to break-even (entry + 0.3%) — capital protected
-                            trailing_sl = max(trailing_sl, actual_entry * 1.003)
-
-                    # ── T2 Hit ────────────────────────────────────────────────
-                    if t1_hit and not t2_hit and bh >= t2_live:
-                        t2_hit = True
-                        if inv_type_bt in ("short", "swing"):
-                            # Remaining 50% exits at T2
-                            t2_pnl = round((t2_live - actual_entry) * 0.50, 4)
-                            blended_pnl = partial_pnl + t2_pnl
-                            exit_price = round(actual_entry + blended_pnl, 2)
-                            exit_reason = f"T2 Hit (50% at T1 + 50% at T2)"
-                        else:
-                            exit_price = t2_live
-                            exit_reason = "T2 Hit"
-                        exit_date = dates[j]
-                        outcome = "WIN_T2"; break
-
-                    # ── Dead Position Early Exit (Advisory Report v2, Rule Change 04) ──
-                    # If trade held >50% of max hold, MFE never reached 2%, and price is
-                    # still below entry → cut the dead position, redeploy capital
-                    if (inv_type_bt == "short" and not t1_hit
-                            and hold > cfg["max_bars"] * 0.50
-                            and max_mfe_seen < 0.02
-                            and bc < actual_entry):
-                        exit_date   = dates[j]
-                        exit_price  = round(bc, 2)
-                        exit_reason = (f"Dead position cut: held {hold}d, MFE only "
-                                       f"{max_mfe_seen*100:.1f}% — never moved favorably")
-                        pnl_dead    = round(bc - actual_entry, 2)
-                        outcome     = "LOSS"
-                        break
-
-                    # ── T2 Timeout post-T1 ────────────────────────────────────────────
-                    # short/swing: 5/15 days post-T1
-                    # long: 60 days post-T1 (wider window for multi-month moves)
-                    _bt_timeout = 5 if inv_type_bt == "swing" else 60 if inv_type_bt in ("long", "hedge_fund") else 15
-                    _bt_rem_pct = 0.50  # all types: 50% remaining after T1 partial exit
-                    if t1_hit and not t2_hit and t1_hit_bar and (j - t1_hit_bar) >= _bt_timeout:
-                        # Exit remaining portion at current close
-                        rem_pnl = round((bc - actual_entry) * _bt_rem_pct, 4)
-                        blended_pnl = partial_pnl + rem_pnl
-                        exit_price = round(actual_entry + blended_pnl, 2)
-                        exit_date  = dates[j]
-                        exit_reason = f"T2 timeout ({_bt_timeout}d post-T1) — exit remaining {_bt_rem_pct*100:.0f}% at ₹{bc:.2f}"
-                        outcome = "WIN" if exit_price > actual_entry else "LOSS"
-                        break
-
-                    # ── Trailing SL update ────────────────────────────────────
-                    if trailing_active:
-                        if inv_type_bt in ("short", "swing") and t1_hit:
-                            if inv_type_bt == "swing":
-                                new_trail = round(bc * 0.985, 2)  # tight 1.5% progressive trail for swing
-                            else:
-                                # 3-day low trail (Advisory Rule 3)
-                                _trail_window = trade_lows[-3:] if len(trade_lows) >= 3 else trade_lows
-                                new_trail = round(min(_trail_window) * 0.998, 2)
-                        elif inv_type_bt in ("long", "hedge_fund") and t1_hit:
-                            # v4.6: Wide 5% trailing stop for long-term holds
-                            # 3% was too tight for multi-month positions — normal vol is 2-4%/week
-                            new_trail = round(bc * 0.950, 2)
-                        else:
-                            new_trail = round(bc * 0.985, 2)
-                        trailing_sl = max(trailing_sl, new_trail)
-                        # Never let trailing SL go below entry cost (T1 already hit)
-                        if t1_hit:
-                            trailing_sl = max(trailing_sl, actual_entry * 1.001)
-                    elif inv_type_bt == "hedge_fund" and hold > 8:
-                        trailing_active = True
-                        trailing_sl = max(trailing_sl, round(bc * 0.982, 2))
-
-                    # ── SL Hit ────────────────────────────────────────────────
-                    if bl <= trailing_sl:
-                        exit_date = dates[j]; exit_price = trailing_sl
-                        if (inv_type_bt in ("short", "swing", "long", "hedge_fund") and t1_hit and partial_exit_done):
-                            # partial exit PnL calculation
-                            rem_pnl = round((trailing_sl - actual_entry) * _bt_rem_pct, 4)
-                            blended_pnl = partial_pnl + rem_pnl
-                            exit_price  = round(actual_entry + blended_pnl, 2)
-                            exit_reason = (f"Trail SL ₹{trailing_sl:.2f} ({_bt_rem_pct*100:.0f}% remaining — "
-                                           f"{(1-_bt_rem_pct)*100:.0f}% locked at T1 ₹{t1_live:.2f})")
-                            outcome = "WIN" if exit_price > actual_entry else "LOSS"
-                        elif trailing_active:
-                            exit_reason = f"Trailing SL ₹{trailing_sl:.2f} ({'T1 locked' if t1_hit else 'progressive trail'})"
-                            outcome = "WIN" if t1_hit else "LOSS"
-                        else:
-                            exit_reason = f"SL Hit ₹{trailing_sl:.2f}"
-                            outcome = "LOSS"
-                        break
-
-                if not exit_date:
-                    last_j = min(entry_i + cfg["max_bars"], len(closes)-1)
-                    exit_date  = dates[last_j]
-                    bc_last    = closes[last_j]
-                    hold_final = last_j - entry_i
-                    if t1_hit and partial_exit_done:
-                        rem_pnl = round((bc_last - actual_entry) * _bt_rem_pct, 4)
-                        blended = partial_pnl + rem_pnl
-                        exit_price = round(actual_entry + blended, 2)
-                        exit_reason = f"Time exit {hold_final}d ({(1-_bt_rem_pct)*100:.0f}% at T1, {_bt_rem_pct*100:.0f}% at close)"
-                    else:
-                        exit_price = bc_last
-                        exit_reason = f"Time exit {hold_final}d {'(T1 reached, trailed)' if t1_hit else '(no signal hit)'}"
-                    outcome = "WIN" if exit_price > actual_entry else "LOSS"
-
-                hold_days = (date_to_idx[exit_date] - entry_i) if exit_date in date_to_idx else cfg["max_bars"]
-                pnl_abs   = round(exit_price - actual_entry, 2)
-                pnl_pct   = round(pnl_abs / actual_entry * 100, 2)
-                actual_rr = round(pnl_abs / max(actual_entry - sl_live, 0.01), 2)
-
-                _mfe_result = mfe_mae(actual_entry, exit_price, trade_highs, trade_lows)
-
-                return {
-                    "actual_entry":    round(actual_entry, 2),
-                    "sl_live":         round(sl_live, 2),
-                    "t1_live":         round(t1_live, 2),
-                    "t2_live":         round(t2_live, 2),
-                    "trailing_sl":     round(trailing_sl, 2),
-                    "trailing_active": trailing_active,
-                    "t1_hit":          t1_hit,
-                    "t2_hit":          t2_hit,
-                    "partial_exit":    partial_exit_done,
-                    "partial_pnl":     round(partial_pnl, 4),
-                    "exit_price":      round(exit_price, 2),
-                    "exit_date":       exit_date,
-                    "exit_reason":     exit_reason,
-                    "outcome":         outcome,
-                    "hold_days":       hold_days,
-                    "pnl_abs":         pnl_abs,
-                    "pnl_pct":         pnl_pct,
-                    "actual_rr":       actual_rr,
-                    "mfe_pct":         _mfe_result["mfe_pct"],
-                    "mae_pct":         _mfe_result["mae_pct"],
-                    "mfe_abs":         _mfe_result["mfe_abs"],
-                    "mae_abs":         _mfe_result["mae_abs"],
-                    "captured_pct":    _mfe_result["captured_pct"],
-                }
-
-            # ── Dynamic level calculator using unified_logic ──────────────────
-            # This is the SAME logic as the advisor — guaranteed consistency.
-            def _levels(closes, highs, lows, volumes, i, inv_type, atr14=0.0):
-                cur = closes[i]
-                sqp = _mbt.sqrt(cur)
-
-                # Build S/R lists from fractal analysis (lookback)
-                lb = min(i, 120 if inv_type == "swing" else 200)
-                h_sr = highs[max(0,i-lb):i+1]; lo_sr = lows[max(0,i-lb):i+1]
-                sups_f = []; ress_f = []
-                for k in range(5, len(lo_sr)-5):
-                    if lo_sr[k] == min(lo_sr[k-5:k+6]): sups_f.append({"price": lo_sr[k]})
-                    if h_sr[k]  == max(h_sr[k-5:k+6]):  ress_f.append({"price": h_sr[k]})
-                # Sort nearest first
-                all_sup_l = sorted([s for s in sups_f if s["price"] < cur*0.998], key=lambda x: x["price"], reverse=True)
-                all_res_l = sorted([r for r in ress_f if r["price"] > cur*1.002], key=lambda x: x["price"])
-
-                # Wave position for long type
-                lb_wv = min(i, 250)
-                wv_lo = min(lows[max(0,i-lb_wv):i+1]) if lb_wv > 10 else cur*0.70
-                wv_hi = max(highs[max(0,i-lb_wv):i+1]) if lb_wv > 10 else cur*1.50
-                wv_rng = max(wv_hi - wv_lo, cur*0.05)
-                wv_pos = (cur - wv_lo) / wv_rng
-
-                # Trend strength for cycle-phase SL/T1 adaptation (8yr: TS<-10 = 63.9% WR)
-                _bt_ts = 0.0
-                if lb_wv > 20:
-                    _c20  = closes[max(0,i-20):i+1]
-                    _sma10 = sum(_c20[-10:]) / 10 if len(_c20) >= 10 else cur
-                    _sma20 = sum(_c20) / len(_c20) if _c20 else cur
-                    _bt_ts = ((_sma10 - _sma20) / _sma20) * 100 if _sma20 > 0 else 0.0
-
-                # ML reversal for level computation (use cached prediction if available)
-                _ml_rev_price = None; _ml_conf_bt = 0.0
-                try:
-                    if len(closes) >= 60:
-                        _ml_bt = predict_reversal(
-                            closes=closes[max(0,i-100):i+1],
-                            highs=highs[max(0,i-100):i+1],
-                            lows=lows[max(0,i-100):i+1],
-                            volumes=volumes[max(0,i-100):i+1],
-                            current_price=cur,
-                            symbol=_sym,
-                        )
-                        _ml_rev_price = _ml_bt.get("reversal_price")
-                        _ml_conf_bt   = _ml_bt.get("confidence", 0.0)
-                        _ml_dir_bt    = _ml_bt.get("direction", "NEUTRAL")
-                        # Only use ML reversal price if direction matches expected (BUY)
-                        if _ml_dir_bt != "UP": _ml_rev_price = None
-                except Exception: pass
-
-                # Use unified_logic.compute_levels (atr14 = ATR-based SL for short)
-                # Use the trend_strength already computed in gate block for consistency
-                _bt_ts_for_levels = _bt_ts_live if '_bt_ts_live' in dir() else _bt_ts
-                lvl = compute_levels(
-                    inv_type=inv_type, risk_pref="balanced",
-                    price=cur, all_sup=all_sup_l, all_res=all_res_l,
-                    ml_reversal_price=_ml_rev_price, ml_confidence=_ml_conf_bt,
-                    wave_pos_pct=wv_pos, wave_low=wv_lo, wave_high=wv_hi,
-                    atr14=atr14,
-                    trend_strength=float(_bt_ts_for_levels),
-                )
-                return {
-                    "entry":    lvl["entry"],     "entry_src": lvl["entry_src"],
-                    "sl":       lvl["sl"],        "sl_src":    lvl["sl_src"],
-                    "t1":       lvl["t1"],        "t1_src":    lvl["t1_src"],
-                    "t2":       lvl["t2"],        "t2_src":    lvl["t2_src"],
-                    "risk":     lvl["risk"],      "reward1":   lvl["reward1"],
-                    "reward2":  lvl["reward2"],
-                    "rr1":      lvl["rr_ratio"],  "rr2":       lvl["rr_ratio2"],
-                    "spring_low": wv_lo, "range_high": wv_hi,
-                }
-
-
-
-            # ── Main scan ──────────────────────────────────────────────────
-            all_trades = []
-            for _sym in syms_to_scan:
-                inst_bt = ALL_INSTRUMENTS.get(_sym)
-                if not inst_bt: continue
-
-                _px = _cbt.execute("""
-                    SELECT trade_date,open,high,low,close,volume
-                    FROM daily_prices WHERE symbol=? AND trade_date>=? AND trade_date<=?
-                    AND close IS NOT NULL ORDER BY trade_date ASC
-                """, (_sym, start_str, end_str)).fetchall()
-                if len(_px) < 25: continue
-
-                dates_bt  = [r[0] for r in _px]
-                opens_bt  = [float(r[1] or r[4]) for r in _px]
-                closes_bt = [float(r[4]) for r in _px]
-                highs_bt  = [float(r[2]) for r in _px]
-                lows_bt   = [float(r[3]) for r in _px]
-                vols_bt   = [int(r[5] or 0) for r in _px]
-
-                i = max(25, cfg["lookback"])
-                while i < len(dates_bt) - 5:
-                    cur_px = closes_bt[i]
-                    analysis_dt = dates_bt[i]
-
-                    # ── Unified signal logic (Gann+Technical, v3.9 — no Wyckoff) ─────
-                    # Common indicators computed for all investment types
-                    sma20 = sum(closes_bt[max(0,i-20):i+1]) / min(20, i+1)
-                    sma50 = sum(closes_bt[max(0,i-50):i+1]) / min(50, i+1)
-                    sma200= sum(closes_bt[max(0,i-200):i+1]) / min(200, i+1)
-
-                    # RSI(14) — used by all modes
-                    rtail = closes_bt[max(0,i-14):i+1]
-                    rsi = 50.0
-                    if len(rtail) >= 15:
-                        g,l=0.0,0.0
-                        for ri in range(1,len(rtail)):
-                            ch=rtail[ri]-rtail[ri-1]
-                            if ch>0:g+=ch
-                            else:l-=ch
-                        ag,al=g/14,l/14
-                        rsi=round(100-100/(1+ag/al),1) if al>0 else 100.0
-
-                    # Gann Sq9 proximity check — is price near a Sq9 level?
-                    import math as _mbt2
-                    _sqp_bt = _mbt2.sqrt(cur_px)
-                    _sq9_sups_bt = [round(max(0.01,_sqp_bt-d)**2,2) for d in [0.25,0.5,1.0]]
-                    _sq9_ress_bt = [round((_sqp_bt+d)**2,2) for d in [0.25,0.5,1.0]]
-                    _near_sq9_sup = any(abs(cur_px-s)/cur_px < 0.015 for s in _sq9_sups_bt)
-                    _near_sq9_res = any(abs(cur_px-r)/cur_px < 0.015 for r in _sq9_ress_bt)
-
-                    # Bollinger Band position
-                    _bb_m = sma20
-                    _bb_s = (sum((closes_bt[max(0,i-19+k)]- _bb_m)**2 for k in range(min(20,i+1)))/min(20,i+1))**0.5
-                    _bb_pct_bt = (cur_px-(_bb_m-2*_bb_s))/max(4*_bb_s,0.001)
-
-                    # Tech signal: regime indicator (replaces Wyckoff regime)
-                    _above_200  = cur_px > sma200
-                    _above_50   = cur_px > sma50
-                    _above_20   = cur_px > sma20
-                    _tech_regime= ("BULL" if (_above_200 and _above_50) else
-                                   "WEAK_BULL" if _above_50 else
-                                   "BEAR" if not _above_200 else "SIDEWAYS")
-
-                    # Avoid buying swing/short setups in bearish regimes (v4.5 Restructure)
-                    if inv_type_bt in ("swing", "short") and _tech_regime in ("BEAR", "STRONG_BEAR"):
-                        i += cfg["step"]; continue
-
-                    # v4.6: Only block long entries in extreme STRONG_BEAR (allows mild BEAR — contrarian)
-                    if inv_type_bt in ("long", "hedge_fund") and _tech_regime == "STRONG_BEAR":
-                        i += cfg["step"]; continue
-
-                    # ── Signal conditions — UNIFIED LOGIC (matches advisor exactly) ──
-                    # Same gates as unified_logic.passes_gate() for consistency
-
-                    # ── Signal gate: unified_logic.passes_gate() + ML augmentation ──
-                    # Same gates as advisor — guaranteed consistency across all modules
-                    # Compute ATR14 for adaptive SL
-                    _bt_atr14 = 0.0
-                    if i >= 14:
-                        _bt_atr14 = sum(
-                            max(highs_bt[i-k] - lows_bt[i-k],
-                                abs(highs_bt[i-k] - closes_bt[i-k-1]),
-                                abs(lows_bt[i-k]  - closes_bt[i-k-1]))
-                            for k in range(1, 15)
-                        ) / 14
-
-                    # Vol spike
-                    _bt_avg_vol = (sum(vols_bt[max(0,i-10):i]) / max(10, 1)) if i > 0 else 1
-                    _bt_vol_spike = round(vols_bt[i] / max(_bt_avg_vol, 1), 2)
-
-                    # Sq9 proximity
-                    import math as _mbt2
-                    _bt_sqp = _mbt2.sqrt(cur_px)
-                    _bt_sq9s1 = round(max(0.01, _bt_sqp - 0.5)**2, 2)
-                    _bt_sq9s2 = round(max(0.01, _bt_sqp - 1.0)**2, 2)
-                    _bt_sq9_prox = min(abs(cur_px - _bt_sq9s1)/max(cur_px,1),
-                                       abs(cur_px - _bt_sq9s2)/max(cur_px,1))
-
-                    # Fractal touch count
-                    _bt_lb_lows = lows_bt[max(0,i-120):i]
-                    _bt_fractal_sup = min(_bt_lb_lows) if _bt_lb_lows else cur_px * 0.97
-                    _bt_fractal_touches = sum(
-                        1 for lo in _bt_lb_lows
-                        if abs(lo - _bt_fractal_sup) / max(_bt_fractal_sup,1) < 0.015
-                    )
-
-                    # News score (already fetched in this loop? — use 0.0 as default for gate)
-                    _bt_news_score = 0.0
-                    try:
-                        _bt_ns = _cbt.execute("""
-                            SELECT AVG(COALESCE(calibrated_score, raw_score, 0))
-                            FROM news_sentiment
-                            WHERE symbol=? AND published_at >= date(?,'-15 days') AND published_at <= ?
-                        """, (_sym, analysis_dt, analysis_dt)).fetchone()
-                        _bt_news_score = float(_bt_ns[0]) if _bt_ns and _bt_ns[0] else 0.0
-                    except Exception: pass
-
-                    # For long-type backtest: compute cycle params from available history
-                    _bt_52h = max(highs_bt[max(0,i-252):i+1]) if i > 20 else cur_px * 1.2
-                    _bt_52l = min(lows_bt[max(0,i-252):i+1])  if i > 20 else cur_px * 0.7
-                    # Trend strength from SMA10 vs SMA20 (fast approximation)
-                    _bt_sma10 = sum(closes_bt[max(0,i-10):i+1]) / min(10, i+1)
-                    _bt_sma20b = sum(closes_bt[max(0,i-20):i+1]) / min(20, i+1)
-                    _bt_ts_live = ((_bt_sma10 - _bt_sma20b) / _bt_sma20b) * 100 if _bt_sma20b > 0 else 0.0
-
-                    # ── 5-Condition Accumulation Score (required for long gate) ──
-                    # compute_acc_score was removed from app.py in v3.9 diff but
-                    # never moved anywhere — restored in unified_logic.py.
-                    _bt_acc_score = 0
-                    _bt_sq9_bounce = False
-                    if inv_type_bt == "long":
-                        try:
-                            import math as _mbt_acc
-                            _bt_sq9p = _mbt_acc.sqrt(cur_px)
-                            _bt_sq9_sup = round(max(0.01, _bt_sq9p - 0.5) ** 2, 2)
-                            _cl_acc = closes_bt[max(0, i-252):i+1]
-                            _vl_acc = vols_bt[max(0, i-252):i+1]
-                            _hi_acc = highs_bt[max(0, i-252):i+1]
-                            _lo_acc = lows_bt[max(0, i-252):i+1]
-                            _bt_acc_score = compute_acc_score(
-                                closes=_cl_acc, highs=_hi_acc,
-                                lows=_lo_acc, volumes=_vl_acc,
-                                price=cur_px,
-                                price_52wk_high=_bt_52h,
-                                price_52wk_low=_bt_52l,
-                                rsi=rsi,
-                            )
-                            # Sq9 bounce confirmation
-                            from core.gann_math import sq9_bounce_confirmed as _sq9bc_bt
-                            if len(_cl_acc) >= 5:
-                                _bt_sq9_bounce = _sq9bc_bt(
-                                    price=cur_px,
-                                    recent_closes=_cl_acc[-15:],
-                                    recent_volumes=_vl_acc[-15:] if _vl_acc else [],
-                                    sq9_level=_bt_sq9_sup,
-                                )
-                        except Exception: pass
-
-                    # Swing low % for long gate D
-                    _bt_swing_low_pct = 0.0
-                    if inv_type_bt == "long" and i >= 20:
-                        _swl = min(lows_bt[max(0, i-20):i+1])
-                        _bt_swing_low_pct = (cur_px - _swl) / cur_px * 100 if cur_px > 0 else 0.0
-
-                    _bt_gate_ok, _bt_gate_reason = passes_gate(
-                        inv_type=inv_type_bt,
-                        is_single_stock=False,
-                        rsi=rsi,
-                        price=cur_px, sma20=sma20, sma50=sma50,
-                        regime=_tech_regime,
-                        vol_spike=_bt_vol_spike,
-                        sq9_proximity=_bt_sq9_prox,
-                        fractal_touches=_bt_fractal_touches,
-                        news_score=_bt_news_score,
-                        open_positions=0,
-                        # Long-type cycle params (Fix 2 — consistency with advisor)
-                        trend_strength=_bt_ts_live,
-                        price_52wk_high=_bt_52h,
-                        price_52wk_low=_bt_52l,
-                        nifty_ath_gap=0.5,    # neutral: backtest doesn't have live NIFTY ATH
-                        nifty_rsi=50.0,        # neutral default
-                        sq9_bounce_confirmed=_bt_sq9_bounce,
-                        acc_score=_bt_acc_score,
-                        swing_low_pct=_bt_swing_low_pct,
-                        symbol=_sym,
-                        ruling_planet=inst_bt.ruling_planet,
-                    )
-                    if not _bt_gate_ok:
-                        i += cfg["step"]; continue
-
-                    # ── ML signal augmentation (v3.9) ───────────────────────────
-                    # Predict direction from all available features at this bar
-                    _ml_bt_sig = {"direction":"NEUTRAL","confidence":0.0,"direction_prob":0.5,
-                                  "reversal_prob":0.5,"signal_alignment":0.5}
-                    try:
-                        if len(closes_bt) >= 60:
-                            _ml_bt_sig = predict_reversal(
-                                closes=closes_bt[max(0,i-100):i+1],
-                                highs=highs_bt[max(0,i-100):i+1],
-                                lows=lows_bt[max(0,i-100):i+1],
-                                volumes=vols_bt[max(0,i-100):i+1],
-                                current_price=cur_px,
-                                symbol=_sym,
-                            )
-                    except Exception: pass
-
-                    # If ML model is trained and has high confidence opposing our signal → skip
-                    _ml_dir_bt = _ml_bt_sig.get("direction", "NEUTRAL")
-                    _ml_conf_bt = _ml_bt_sig.get("confidence", 0.0)
-                    if _ml_conf_bt > 0.75 and _ml_dir_bt == "DOWN":
-                        i += cfg["step"]; continue   # ML strongly disagrees → skip this bar
-
-                    # ── Calculate unified advisor confidence score inside backtest (v4.4) ──
-                    gann_100 = 85.0 if _near_sq9_sup else 40.0
-                    tech_100 = 50.0
-                    if _tech_regime in ("BULL", "STRONG_BULL"):
-                        tech_100 = 80.0
-                    elif _tech_regime == "WEAK_BULL":
-                        tech_100 = 65.0
-                    elif _tech_regime == "BEAR":
-                        tech_100 = 35.0
-                    if 45 <= rsi <= 55:
-                        tech_100 = min(100.0, tech_100 + 15.0)
-
-                    simons_100 = 50.0
-                    if _bb_pct_bt < 0.35:
-                        simons_100 = 75.0
-
-                    natal_100 = 50.0
-                    try:
-                        from datetime import date as _dt_bt3
-                        _dt_obj = _dt_bt3.fromisoformat(analysis_dt) if isinstance(analysis_dt, str) else analysis_dt
-                        _bt_pd = get_planet_dashboard(_dt_obj)
-                        _bt_bull_c = sum(1 for a in _bt_pd.get("aspects", []) if a.get("direction") == "BULLISH")
-                        _bt_bear_c = sum(1 for a in _bt_pd.get("aspects", []) if a.get("direction") == "BEARISH")
-                        natal_100 = min(100.0, max(0.0, 50.0 + (_bt_bull_c - _bt_bear_c) * 12.0))
-                    except Exception:
-                        natal_100 = 60.0
-
-                    fund_grade = getattr(inst_bt, "fundamental_grade", "C")
-                    fund_100 = {"A": 90.0, "B": 80.0, "C": 60.0, "D": 40.0, "F": 20.0}.get(fund_grade, 60.0)
-
-                    sent_100 = 50.0
-                    if _bt_news_score > 0.08:
-                        sent_100 = 80.0
-                    elif _bt_news_score < -0.08:
-                        sent_100 = 30.0
-
-                    _bt_nak_score = 0.0
-                    try:
-                        from core.nakshatra_engine import compute_nakshatra_alignment
-                        _dt_obj = _dt_bt3.fromisoformat(analysis_dt) if isinstance(analysis_dt, str) else analysis_dt
-                        _bt_nak = compute_nakshatra_alignment(
-                            symbol=_sym,
-                            analysis_date=_dt_obj,
-                            inv_type=inv_type_bt,
-                            ruling_planet=inst_bt.ruling_planet,
-                            sector=inst_bt.sector
-                        )
-                        _bt_nak_score = _bt_nak.get("nak_score", 0.0)
-                    except Exception: pass
-
-                    # Fetch bulk block deals signal early (v4.4)
-                    _bd = _cbt.execute("""
-                        SELECT deal_type, SUM(quantity*price)
-                        FROM bulk_block_deals WHERE symbol=? AND deal_date >= date(?,'-20 days')
-                        AND deal_date <= ? GROUP BY deal_type
-                    """, (_sym, analysis_dt, analysis_dt)).fetchall()
-                    buy_v  = sum(float(r[1] or 0) for r in _bd if r[0]=="BUY")
-                    sell_v = sum(float(r[1] or 0) for r in _bd if r[0]=="SELL")
-                    bd_net = round((buy_v-sell_v)/1e7, 2)
-                    bd_sig = "BUY" if bd_net>1 else "SELL" if bd_net<-1 else "NEUTRAL"
-
-                    _bt_sc = compute_score(
-                        inv_type_bt,
-                        gann_100=gann_100,
-                        technical_100=tech_100,
-                        simons_100=simons_100,
-                        natal_100=natal_100,
-                        fundamental_100=fund_100,
-                        sentiment_100=sent_100,
-                        ml_direction_prob=_ml_bt_sig.get("direction_prob", 0.5),
-                        ml_confidence=_ml_conf_bt,
-                        sq9_proximity=_bt_sq9_prox,
-                        regime=_tech_regime,
-                        nak_score=_bt_nak_score,
-                        data_source="real",
-                        days_to_trough=999,
-                        ruling_aspect_applying=False,
-                        bulk_signal=(1.0 if bd_sig == "BUY" else -1.0 if bd_sig == "SELL" else 0.0)
-                    )
-
-                    # FILTER BY HIGH CONVICTION THRESHOLD (v4.4/v4.6 restructure)
-                    # swing/short: 50.0 (strong signal quality required)
-                    # long: 45.0 (relaxed — quality pullback approach, gates do the filtering)
-                    _bt_threshold = 50.0 if inv_type_bt in ("swing", "short") else 45.0
-                    if _bt_sc["total"] < _bt_threshold:
-                        i += cfg["step"]; continue
-
-                    signal_ok = True
-
-                    # Tech regime dict for reasons (replaces Wyckoff dict)
-                    reg_d = {"regime":_tech_regime, "tradeable":_above_50,
-                             "reason":f"Price {'above' if _above_50 else 'below'} SMA50",
-                             "trend_strength": round(min(100,(cur_px/sma200-1)*100),1)}
-                    # Breakout detection (replaces Wyckoff breakout)
-                    _prev_high = max(highs_bt[max(0,i-5):i]) if i>0 else cur_px
-                    _atr5 = (sum(abs(highs_bt[max(0,i-5+k)]-lows_bt[max(0,i-5+k)]) for k in range(min(5,i+1)))/max(5,1)) if i>0 else cur_px*0.02
-                    _is_breakout = cur_px > _prev_high and vols_bt[i] > sum(vols_bt[max(0,i-10):i])/max(10,1)*1.5 if i>0 else False
-                    brkout = {"score":80 if _is_breakout else 20, "vol_spike":vols_bt[i]/max(sum(vols_bt[max(0,i-10):i])/max(10,1),1),
-                              "range_expansion":(highs_bt[i]-lows_bt[i])/_atr5,"close_strength":_bb_pct_bt,
-                              "signals":[],"is_breakout":_is_breakout}
-
-                    if not signal_ok:
-                        i += cfg["step"]; continue
-
-                    # ── Dynamic levels ────────────────────────────────────
-                    lvl = _levels(closes_bt, highs_bt, lows_bt, vols_bt, i, inv_type_bt,
-                                      atr14=_bt_atr14 if inv_type_bt == "short" else 0.0)
-                    if lvl["rr1"] < cfg["min_rr"]:
-                        i += cfg["step"]; continue
-
-                    # ── Institutional + news data ──────────────────────────
-                    try:
-                        _ns = _cbt.execute("""
-                            SELECT AVG(COALESCE(calibrated_score, raw_score, 0)) FROM news_sentiment
-                            WHERE symbol=? AND published_at >= date(?,'-15 days') AND published_at <= ?
-                        """, (_sym, analysis_dt, analysis_dt)).fetchone()
-                        news_sc = round(float(_ns[0] or 0), 3) if _ns and _ns[0] else None
-                    except Exception:
-                        try:
-                            _ns = _cbt.execute("""
-                                SELECT AVG(raw_score) FROM news_sentiment
-                                WHERE symbol=? AND published_at >= date(?,'-15 days') AND published_at <= ?
-                            """, (_sym, analysis_dt, analysis_dt)).fetchone()
-                            news_sc = round(float(_ns[0] or 0), 3) if _ns and _ns[0] else None
-                        except Exception:
-                            news_sc = None
-
-                    # Bulk deals already fetched early in the loop (v4.4)
-
-                    # ── Dynamic exit plan (unified_logic) ──────────────────
-                    from datetime import date as _dt_bt
-                    _buy_dt_bt  = _dt_bt.fromisoformat(dates_bt[min(i+1, len(dates_bt)-1)])
-                    _anal_dt_bt = _dt_bt.fromisoformat(analysis_dt)
-                    _exit_plan  = compute_exit_plan(
-                        inv_type=inv_type_bt,
-                        entry=lvl["entry"], t1=lvl["t1"], t2=lvl["t2"],
-                        buy_date=_buy_dt_bt, analysis_date=_anal_dt_bt,
-                        chart_closes=closes_bt[max(0, i-20):i+1],
-                    )
-
-                    # ── Simulate trade ─────────────────────────────────────
-                    tr = _simulate(closes_bt, highs_bt, lows_bt, vols_bt, lvl, i, dates_bt)
-
-                    # ── Build reasons ──────────────────────────────────────
-                    buy_reas = []
-                    # ML signal first if model is trained
-                    if _ml_bt_sig.get("model_trained") and _ml_conf_bt > 0.60:
-                        buy_reas.append(f"ML: {_ml_dir_bt} conf {_ml_conf_bt:.0%} — rev ₹{_ml_bt_sig.get('reversal_price',0):,.2f}")
-                    buy_reas.append(f"Tech Regime: {reg_d['regime']} — {reg_d['reason'][:60]}")
-                    buy_reas.append(f"RSI: {rsi:.1f} | SMA20: ₹{sma20:.2f} | SMA50: ₹{sma50:.2f}")
-                    buy_reas.append(f"BB Position: {_bb_pct_bt:.0%} | Gann Sq9 near: {'Yes' if _near_sq9_sup else 'No'}")
-                    buy_reas.append(f"Entry: {lvl['entry_src']}")
-                    buy_reas.append(f"SL: {lvl['sl_src']} | T1: {lvl['t1_src']}")
-                    if news_sc and news_sc > 0.1: buy_reas.append(f"News bullish {news_sc:+.3f}")
-                    if bd_sig == "BUY": buy_reas.append(f"Bulk deal buy ₹{bd_net:.1f}Cr")
-                    if brkout["is_breakout"]: buy_reas.append(f"Breakout: vol {brkout['vol_spike']:.2f}x + range {brkout['range_expansion']:.2f}x ATR")
-
-                    sell_reas = []
-                    sell_reas.append(tr["exit_reason"])
-                    sell_reas.append(f"Risk ₹{lvl['risk']:.2f} | Reward1 ₹{lvl['reward1']:.2f} | R:R {lvl['rr1']:.2f}:1")
-                    if tr["trailing_active"]: sell_reas.append(f"Trailing SL at ₹{tr['trailing_sl']:.2f}")
-                    if news_sc and news_sc < -0.1: sell_reas.append(f"News headwind {news_sc:+.3f}")
-
-                    all_trades.append({
-                        "Symbol":              _sym,
-                        "Name":                inst_bt.name,
-                        "Sector":              inst_bt.sector,
-                        "Investment Type":     ("Hedge Fund" if inv_type_bt=="hedge_fund"
-                                                else inv_type_bt.capitalize()),
-                        "Validation Regime":   "IN-SAMPLE" if dates_bt[min(i+1,len(dates_bt)-1)] < cutoff_str else "OUT-OF-SAMPLE",
-                        "Tech Regime":         reg_d["regime"],
-                        "RSI at Entry":         rsi,
-                        "Analysis Date":        analysis_dt,
-                        "Entry Date":          dates_bt[min(i+1,len(dates_bt)-1)],
-                        "Entry Price (₹)":     tr["actual_entry"],
-                        "Stop Loss (₹)":       tr["sl_live"],
-                        "Target 1 (₹)":        tr["t1_live"],
-                        "Target 2 (₹)":        tr["t2_live"],
-                        "SL Source":           lvl["sl_src"],
-                        "T1 Source":           lvl["t1_src"],
-                        "Risk (₹)":            lvl["risk"],
-                        "Reward 1 (₹)":        lvl["reward1"],
-                        "Reward 2 (₹)":        lvl["reward2"],
-                        "R:R (T1)":            lvl["rr1"],
-                        "R:R (T2)":            lvl["rr2"],
-                        "Exit Date":           tr["exit_date"],
-                        "Exit Price (₹)":      tr["exit_price"],
-                        "Exit Reason":         tr["exit_reason"],
-                        "Actual Hold Days":    tr["hold_days"],
-                        "Expected Hold Days":  _exit_plan.get("hold_days", tr["hold_days"]),
-                        "Exit Source":         _exit_plan.get("exit_source", "simulated"),
-                        "Trail Rule":          _exit_plan.get("trail_rule", "")[:120],
-                        "Trailing SL (₹)":     tr["trailing_sl"],
-                        "Trailing Active":     "Yes" if tr["trailing_active"] else "No",
-                        "T1 Achieved":         "Yes" if tr["t1_hit"] else "No",
-                        "T2 Achieved":         "Yes" if tr["t2_hit"] else "No",
-                        "P&L (₹)":             tr["pnl_abs"],
-                        "P&L (%)":             tr["pnl_pct"],
-                        "Actual R:R":          tr["actual_rr"],
-                        "Outcome":             tr["outcome"],
-                        "MFE (%)":             tr["mfe_pct"],
-                        "MAE (%)":             tr["mae_pct"],
-                        "MFE (₹)":             tr["mfe_abs"],
-                        "MAE (₹)":             tr["mae_abs"],
-                        "Capture Efficiency %":tr["captured_pct"],
-                        "BB Position %":       round(_bb_pct_bt*100, 1),
-                        "Breakout":             "Yes" if brkout["is_breakout"] else "No",
-                        "Vol Spike":            round(brkout["vol_spike"], 2),
-                        "Range Expansion":      round(brkout["range_expansion"], 2),
-                        "Market Regime":        reg_d["regime"],
-                        "Trend Strength":       round(_bt_ts_live, 2),
-                        "Gann Sq9 Near Sup":    "Yes" if _near_sq9_sup else "No",
-                        "News Sentiment":      f"{news_sc:+.3f}" if news_sc is not None else "N/A",
-                        "Bulk Deal Signal":    bd_sig,
-                        "Bulk Net (Cr)":       bd_net,
-                        "SMA20 at Entry":      round(sma20, 2),
-                        "SMA50 at Entry":      round(sma50, 2),
-                        "Buy Reasons":         " | ".join(buy_reas[:6]),
-                        "Sell Reasons":        " | ".join(sell_reas[:4]),
-                        "Ruling Planet":       inst_bt.ruling_planet,
-                        "ML Direction":        _ml_bt_sig.get("direction","N/A"),
-                        "ML Confidence":       f"{_ml_bt_sig.get('confidence',0):.0%}",
-                        "ML Rev Price":        f"₹{_ml_bt_sig.get('reversal_price',0):,.2f}",
-                        # v2 Rule 3 — partial 60/40 exit tracking
-                        "Partial Exit":        "Yes" if tr.get("partial_exit") else "No",
-                        "Partial PnL (60%)":   round(tr.get("partial_pnl", 0.0) / max(tr["actual_entry"], 0.01) * 100, 2) if tr.get("partial_exit") else 0.0,
-                    })
-
-                    i += max(tr["hold_days"], cfg["step"])
-
-            _cbt.close()
-
-            if not all_trades:
-                return {"error": "No trades generated. Check date range, symbol, and price history in DB."}
-
-            # ════════════════════════════════════════════════════
-            # EXCEL REPORT
-            # ════════════════════════════════════════════════════
-            try:
-                import openpyxl
-                from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
-                from openpyxl.utils import get_column_letter
-            except ImportError:
-                return {"error": "pip install openpyxl"}
+            inv_type_bt = p.get("type", "swing")
+            risk_pref   = p.get("risk", "balanced")
+            capital_val = float(p.get("capital", 100000.0))
+
+            sim_res = simulate_time_machine_portfolio(
+                symbol=sym_filter,
+                inv_type=inv_type_bt,
+                risk_pref=risk_pref,
+                initial_capital=capital_val,
+                start_date=start_str,
+                end_date=end_str
+            )
+
+            if "error" in sim_res:
+                return {"error": sim_res["error"]}
+
+            trades = sim_res.get("closed_trades", [])
+            eq_curve = sim_res.get("equity_curve", [])
+
+            if not trades and not eq_curve:
+                return {"error": "No trades or equity trajectory generated for the selected parameters."}
 
             wb = openpyxl.Workbook()
             C_HDR="0d1e2d"; C_WIN="0a2a18"; C_LOSS="2a0a0a"; C_ALT="0f1e2e"
             C_GOLD="e6b800"; C_GRN="00c87a"; C_RED="e05050"; C_CYN="00d4ff"
-            C_WHT="d8e8f0"; C_DIM="4a6678"; C_PURPLE="cc88ff"; C_ORG="ff9944"
-            B=Side(style="thin",color="1a3040")
-            bdr=Border(left=B,right=B,top=B,bottom=B)
-            def _f(h): return PatternFill("solid",fgColor=h)
-            def _fn(c=C_WHT,bold=False,sz=9): return Font(name="Consolas",color=c,bold=bold,size=sz)
-            def _al(h="center",v="center",wrap=False):
-                return Alignment(horizontal=h,vertical=v,wrap_text=wrap)
+            C_WHT="d8e8f0"; C_DIM="4a6678"; C_ORG="ff9944"
+            B=Side(style="thin", color="1a3040")
+            bdr=Border(left=B, right=B, top=B, bottom=B)
+            def _f(h): return PatternFill("solid", fgColor=h)
+            def _fn(c=C_WHT, bold=False, sz=9): return Font(name="Consolas", color=c, bold=bold, size=sz)
+            def _al(h="center", v="center"): return Alignment(horizontal=h, vertical=v)
 
-            # ── Stats ──
-            def get_sub_stats(trades_list):
-                if not trades_list:
-                    return {
-                        "count": 0, "wins": 0, "losses": 0, "t2_wins": 0,
-                        "win_rate": 0.0, "avg_win": 0.0, "avg_loss": 0.0,
-                        "expectancy": 0.0, "total_pnl": 0.0, "avg_rr": 0.0,
-                        "avg_hold": 0.0, "t1_wins": 0, "avg_mfe": 0.0,
-                        "avg_mae": 0.0, "avg_cap": 0.0,
-                        "mc_mdd_95": 0.0, "deflated_sharpe": 0.0
-                    }
-                wins_sub = [t for t in trades_list if t["Outcome"] in ("WIN", "WIN_T2")]
-                losses_sub = [t for t in trades_list if t["Outcome"] == "LOSS"]
-                t2_wins_sub = [t for t in trades_list if t["Outcome"] == "WIN_T2"]
-                t1_wins_sub = [t for t in trades_list if t["T1 Achieved"] == "Yes"]
-                
-                total_pnl_sub = sum(t["P&L (%)"] for t in trades_list)
-                avg_win_sub = round(sum(t["P&L (%)"] for t in wins_sub) / len(wins_sub), 2) if wins_sub else 0.0
-                avg_loss_sub = round(sum(t["P&L (%)"] for t in losses_sub) / len(losses_sub), 2) if losses_sub else 0.0
-                win_rate_sub = round(len(wins_sub) / len(trades_list) * 100, 1)
-                exp_sub = round((win_rate_sub / 100.0 * avg_win_sub) + ((1.0 - win_rate_sub / 100.0) * avg_loss_sub), 2)
-                avg_rr_sub = round(sum(t["R:R (T1)"] for t in trades_list) / len(trades_list), 2)
-                avg_hold_sub = round(sum(t["Actual Hold Days"] for t in trades_list) / len(trades_list), 1)
-                avg_mfe_sub = round(sum(t.get("Max Favorable (%)", 0.0) for t in trades_list) / len(trades_list), 2)
-                avg_mae_sub = round(sum(t.get("Max Adverse (%)", 0.0) for t in trades_list) / len(trades_list), 2)
-                avg_cap_sub = round(sum(t.get("Capture Efficiency (%)", 0.0) for t in trades_list) / len(trades_list), 1)
-                
-                # Phase 5: Advanced Metrics
-                import numpy as np  # noqa: F811 — np is _np_top at module level, need local alias here
-                from core.advanced_metrics import run_monte_carlo_drawdown, compute_deflated_sharpe
-                returns_list = [t["P&L (%)"] for t in trades_list]
-                mc_res = run_monte_carlo_drawdown(returns_list, iterations=1000)
-                
-                # Basic Sharpe calc for DSR
-                ret_std = float(np.std(returns_list)) if len(returns_list) > 1 else 1.0
-                sharpe = (sum(returns_list) / len(returns_list)) / ret_std if ret_std > 0 else 0
-                # Using 1000 iterations to simulate curve fitting discovery penalty
-                dsr = compute_deflated_sharpe(sharpe, trials=1000, variance=ret_std)
-                
-                return {
-                    "count": len(trades_list),
-                    "wins": len(wins_sub),
-                    "losses": len(losses_sub),
-                    "t2_wins": len(t2_wins_sub),
-                    "win_rate": win_rate_sub,
-                    "avg_win": avg_win_sub,
-                    "avg_loss": avg_loss_sub,
-                    "expectancy": exp_sub,
-                    "total_pnl": round(total_pnl_sub, 1),
-                    "avg_rr": avg_rr_sub,
-                    "avg_hold": avg_hold_sub,
-                    "t1_wins": len(t1_wins_sub),
-                    "avg_mfe": avg_mfe_sub,
-                    "avg_mae": avg_mae_sub,
-                    "avg_cap": avg_cap_sub,
-                    "mc_mdd_95": mc_res["max_drawdown_95"],
-                    "deflated_sharpe": dsr
-                }
-
-            is_trades = [t for t in all_trades if t["Validation Regime"] == "IN-SAMPLE"]
-            oos_trades = [t for t in all_trades if t["Validation Regime"] == "OUT-OF-SAMPLE"]
-
-            is_s = get_sub_stats(is_trades)
-            oos_s = get_sub_stats(oos_trades)
-            all_s = get_sub_stats(all_trades)
-
-            best_t   = max(all_trades, key=lambda t:t["P&L (%)"])
-            worst_t  = min(all_trades, key=lambda t:t["P&L (%)"])
-            type_label = "Hedge Fund" if inv_type_bt=="hedge_fund" else inv_type_bt.capitalize()
-
-            # ═══════ SHEET 1: SUMMARY ═══════
-            ws1 = wb.active; ws1.title = "📊 Summary"
-            ws1.sheet_properties.tabColor = "00c87a"
+            # Sheet 1: Executive Performance Summary
+            ws1 = wb.active
+            ws1.title = "📊 Executive Summary"
             ws1.merge_cells("A1:D1")
-            c=ws1["A1"]
-            c.value = f"Vprofitables UNIFIED BACKTEST — {sym_filter or 'ALL EQUITIES'} — {start_str} → {end_str} — {type_label.upper()} [Gann+Technical+Natal+Fundamental+Sentiment]"
-            c.font=Font(name="Consolas",bold=True,color=C_GOLD,size=13)
-            c.fill=_f(C_HDR); c.alignment=_al(); ws1.row_dimensions[1].height=26
+            c = ws1["A1"]
+            c.value = f"VPROFITABLES TIME-MACHINE REPLAY — {sim_res['symbol']} ({start_str} to {end_str})"
+            c.font = Font(name="Consolas", bold=True, color=C_GOLD, size=12)
+            c.fill = _f(C_HDR); c.alignment = _al(); ws1.row_dimensions[1].height = 28
 
-            def _sec(ws, row, title):
-                ws.merge_cells(f"A{row}:D{row}")
-                c=ws.cell(row=row,column=1,value=title)
-                c.font=_fn(C_CYN,True,9); c.fill=_f("081520"); c.alignment=_al()
-
-            _sec(ws1, 2, "PERFORMANCE METRICS OVER VIEW")
-            
-            # Write 4-column headers at row 3
-            ws1.cell(row=3, column=1, value="Metric").font = _fn(C_CYN, True, 10)
-            ws1.cell(row=3, column=1).fill = _f("081520")
-            ws1.cell(row=3, column=1).alignment = _al("left")
-            ws1.cell(row=3, column=1).border = bdr
-
-            ws1.cell(row=3, column=2, value="In-Sample (70% Optimization)").font = _fn(C_GOLD, True, 10)
-            ws1.cell(row=3, column=2).fill = _f("081520")
-            ws1.cell(row=3, column=2).alignment = _al()
-            ws1.cell(row=3, column=2).border = bdr
-
-            ws1.cell(row=3, column=3, value="Walk-Forward (30% Validation)").font = _fn(C_GOLD, True, 10)
-            ws1.cell(row=3, column=3).fill = _f("081520")
-            ws1.cell(row=3, column=3).alignment = _al()
-            ws1.cell(row=3, column=3).border = bdr
-
-            ws1.cell(row=3, column=4, value="Combined (All)").font = _fn(C_CYN, True, 10)
-            ws1.cell(row=3, column=4).fill = _f("081520")
-            ws1.cell(row=3, column=4).alignment = _al()
-            ws1.cell(row=3, column=4).border = bdr
-
-            ws1.row_dimensions[3].height = 24
-
-            rows_data = [
-                ("Total Trades",          lambda s: s["count"], C_CYN),
-                ("Wins (incl. T2)",       lambda s: f"{s['wins']} ({s['t2_wins']} @ T2)", C_GRN),
-                ("Losses",                lambda s: s["losses"], C_RED),
-                ("Win Rate",              lambda s: f"{s['win_rate']}%", C_GRN),
-                ("Avg Win %",             lambda s: f"+{s['avg_win']}%", C_GRN),
-                ("Avg Loss %",            lambda s: f"{s['avg_loss']}%", C_RED),
-                ("Expectancy/Trade",      lambda s: f"{s['expectancy']:+.2f}%", C_GRN),
-                ("Total P&L",             lambda s: f"{s['total_pnl']:+.1f}%", C_GRN),
-                ("Avg Dynamic R:R",       lambda s: f"{s['avg_rr']}:1", C_CYN),
-                ("Avg Hold Days",         lambda s: f"{s['avg_hold']}d", C_WHT),
-                ("T1 Achievement Rate",   lambda s: f"{s['t1_wins']}/{s['count']}" if s['count'] > 0 else "0/0", C_GRN),
-                ("T2 Achievement Rate",   lambda s: f"{s['t2_wins']}/{s['count']}" if s['count'] > 0 else "0/0", C_GOLD),
-                ("Avg MFE %",             lambda s: f"+{s['avg_mfe']}%", C_GRN),
-                ("Avg MAE %",             lambda s: f"-{s['avg_mae']}%", C_RED),
-                ("Avg Capture Efficiency",lambda s: f"{s['avg_cap']}%", C_GOLD),
-                ("True Max Drawdown (95%)", lambda s: f"{s['mc_mdd_95']}%", C_RED),
-                ("Deflated Sharpe (DSR)",   lambda s: f"{s['deflated_sharpe']}", C_CYN),
+            metrics = [
+                ("Execution Architecture", "Autonomous Time-Machine Replay (Zero Look-Ahead Bias)", C_CYN),
+                ("Investment Type / Horizon", inv_type_bt.upper(), C_GOLD),
+                ("Risk Profile / Model", f"{risk_pref.capitalize()} (Fixed Fractional 1.0% Risk / Half-Kelly)", C_CYN),
+                ("Initial Seed Capital", f"₹{sim_res['initial_capital']:,.2f}", C_WHT),
+                ("Final Account Equity", f"₹{sim_res['final_equity']:,.2f}", C_GRN if sim_res['total_return_pct'] >= 0 else C_RED),
+                ("Net Realized Profit/Loss", f"₹{sim_res['total_pnl']:,.2f}", C_GRN if sim_res['total_pnl'] >= 0 else C_RED),
+                ("Total Return %", f"{sim_res['total_return_pct']:+.2f}%", C_GRN if sim_res['total_return_pct'] >= 0 else C_RED),
+                ("CAGR %", f"{sim_res['cagr']:+.2f}%", C_GRN if sim_res['cagr'] >= 0 else C_RED),
+                ("Peak Max Drawdown %", f"-{sim_res['max_drawdown_pct']:.2f}%", C_RED),
+                ("Sharpe Ratio (Annualized)", f"{sim_res['sharpe_ratio']:.2f}", C_CYN),
+                ("Profit Factor", f"{sim_res['profit_factor']:.2f}", C_GRN if sim_res['profit_factor'] >= 1.5 else C_WHT),
+                ("Total Autonomous Trades", str(sim_res['total_trades']), C_CYN),
+                ("Winning Trades (T1 + T2 + Runner)", str(sim_res['wins']), C_GRN),
+                ("Losing Trades (SL Hit)", str(sim_res['losses']), C_RED),
+                ("System Win Rate %", f"{sim_res['win_rate']:.2f}%", C_GRN if sim_res['win_rate'] >= 50 else C_RED),
             ]
 
-            last_row = 3
-            for ri, (lbl, val_fn, col) in enumerate(rows_data, 4):
-                lc = ws1.cell(row=ri, column=1, value=lbl)
-                lc.font = _fn(C_DIM, True, 9); lc.fill = _f(C_HDR); lc.alignment = _al("left"); lc.border = bdr
-                
-                # In-Sample cell
-                is_val = val_fn(is_s)
-                vc1 = ws1.cell(row=ri, column=2, value=is_val)
-                vc1.font = Font(name="Consolas", bold=True, color=col, size=10)
-                vc1.fill = _f("0a1825"); vc1.alignment = _al("right"); vc1.border = bdr
-                
-                # Out-of-Sample cell
-                oos_val = val_fn(oos_s)
-                vc2 = ws1.cell(row=ri, column=3, value=oos_val)
-                vc2.font = Font(name="Consolas", bold=True, color=col, size=10)
-                vc2.fill = _f("0a1825"); vc2.alignment = _al("right"); vc2.border = bdr
-                
-                # Combined cell
-                all_val = val_fn(all_s)
-                vc3 = ws1.cell(row=ri, column=4, value=all_val)
-                vc3.font = Font(name="Consolas", bold=True, color=col, size=10)
-                vc3.fill = _f("0a1825"); vc3.alignment = _al("right"); vc3.border = bdr
-
+            for ri, (m, v, col) in enumerate(metrics, start=3):
+                ws1.cell(row=ri, column=1, value=m).font = _fn(C_WHT, True, 10)
+                ws1.cell(row=ri, column=1).fill = _f(C_ALT); ws1.cell(row=ri, column=1).border = bdr
+                ws1.cell(row=ri, column=2, value=v).font = _fn(col, True, 10)
+                ws1.cell(row=ri, column=2).fill = _f(C_HDR); ws1.cell(row=ri, column=2).border = bdr
                 ws1.row_dimensions[ri].height = 20
-                last_row = ri
 
-            # Best/Worst/Strategy section below the table
-            _sec(ws1, last_row + 2, "BEST / WORST TRADES & STRATEGY CONTEXT")
-            ws1.row_dimensions[last_row + 2].height = 20
-            
-            strat_info = [
-                ("Best Trade",             f"{best_t['Symbol']} {best_t['P&L (%)']:+.1f}%", C_GRN),
-                ("Worst Trade",            f"{worst_t['Symbol']} {worst_t['P&L (%)']:+.1f}%", C_RED),
-                ("Strategy",               f"Unified: Gann + Technical + Natal + Fundamental + Sentiment + {type_label}", C_CYN),
-                ("Period",                 f"{start_str} → {end_str}", C_WHT),
-                ("Walk-Forward Cutoff",    f"{cutoff_str} (70% In-Sample / 30% Out-of-Sample)", C_GOLD),
-            ]
-            for idx, (lbl, val, col) in enumerate(strat_info, last_row + 3):
-                lc = ws1.cell(row=idx, column=1, value=lbl)
-                lc.font = _fn(C_DIM, True, 9); lc.fill = _f(C_HDR); lc.alignment = _al("left"); lc.border = bdr
-                
-                # Merge columns 2 to 4 for values
-                ws1.merge_cells(start_row=idx, start_column=2, end_row=idx, end_column=4)
-                vc = ws1.cell(row=idx, column=2, value=val)
-                vc.font = Font(name="Consolas", bold=True, color=col, size=10)
-                vc.fill = _f("0a1825"); vc.alignment = _al("left"); vc.border = bdr
-                
-                # Apply borders to the merged cells manually (openpyxl merged cell border fix)
-                for c_col in (2, 3, 4):
-                    ws1.cell(row=idx, column=c_col).border = bdr
-                
-                ws1.row_dimensions[idx].height = 20
-                last_row = idx
+            ws1.column_dimensions["A"].width = 38
+            ws1.column_dimensions["B"].width = 50
 
-            # Tech regime summary (replaces Wyckoff phase breakdown)
-            _sec(ws1, last_row + 2, "TECH REGIME BREAKDOWN")
-            ws1.row_dimensions[last_row + 2].height = 20
-            
-            from collections import Counter
-            phase_ct = Counter(t.get("Tech Regime","N/A") for t in all_trades)
-            last_row = last_row + 2
-            for ri, (ph, cnt) in enumerate(sorted(phase_ct.items()), last_row + 1):
-                ws1.cell(row=ri, column=1, value=ph).font = _fn(C_GOLD, False, 9)
-                ws1.cell(row=ri, column=1).border = bdr
-                
-                ws1.merge_cells(start_row=ri, start_column=2, end_row=ri, end_column=4)
-                ws1.cell(row=ri, column=2, value=f"{cnt} trades").font = _fn(C_WHT, False, 9)
-                
-                for c_col in (2, 3, 4):
-                    ws1.cell(row=ri, column=c_col).border = bdr
-                
-                ws1.row_dimensions[ri].height = 18
-                last_row = ri
+            # Sheet 2: Trade Ledger
+            ws2 = wb.create_sheet("📋 Trade Ledger")
+            t_headers = ["Symbol", "Inv Type", "Entry Date", "Exit Date", "Entry Price (₹)", "Exit Price (₹)", "Shares", "P&L (₹)", "P&L (%)", "Exit Reason", "Days Held", "Outcome"]
+            for ci, h in enumerate(t_headers, 1):
+                c = ws2.cell(row=1, column=ci, value=h)
+                c.font = _fn(C_GOLD, True, 10); c.fill = _f(C_HDR); c.alignment = _al(); c.border = bdr
+            ws2.row_dimensions[1].height = 24
 
-            ws1.column_dimensions["A"].width = 28
-            ws1.column_dimensions["B"].width = 30
-            ws1.column_dimensions["C"].width = 30
-            ws1.column_dimensions["D"].width = 20
+            for ri, tr in enumerate(trades, start=2):
+                is_win = (tr.get("pnl", 0) >= 0)
+                rf = _f(C_WIN if is_win else C_LOSS)
+                row_vals = [
+                    tr.get("symbol", ""), tr.get("inv_type", ""), tr.get("entry_date", ""), tr.get("exit_date", ""),
+                    tr.get("entry_price", 0), tr.get("exit_price", 0), tr.get("shares", 0),
+                    tr.get("pnl", 0), tr.get("pnl_pct", 0), tr.get("exit_reason", ""), tr.get("days_held", 0), tr.get("outcome", "")
+                ]
+                for ci, val in enumerate(row_vals, 1):
+                    c = ws2.cell(row=ri, column=ci, value=val)
+                    col = C_GRN if (ci in (8, 9, 12) and is_win) else (C_RED if (ci in (8, 9, 12) and not is_win) else C_WHT)
+                    c.font = _fn(col, False, 9); c.fill = rf; c.alignment = _al(); c.border = bdr
+                ws2.row_dimensions[ri].height = 18
 
-            # ═══════ SHEET 2: ALL TRADES ═══════
-            ws2=wb.create_sheet("📋 All Trades")
-            ws2.sheet_properties.tabColor="00d4ff"
-            headers=list(all_trades[0].keys())
+            for ci, h in enumerate(t_headers, 1):
+                ws2.column_dimensions[get_column_letter(ci)].width = max(len(h) + 4, 14)
 
-            # Colour groups for headers
-            HDR_COLS = {
-                "Symbol":C_GOLD,"Name":C_GOLD,"Sector":C_DIM,"Investment Type":C_DIM,
-                "Tech Regime":C_PURPLE,
-                "Analysis Date":C_DIM,"Entry Date":C_CYN,"Entry Price (₹)":C_CYN,
-                "Stop Loss (₹)":C_RED,"Target 1 (₹)":C_GRN,"Target 2 (₹)":C_GRN,
-                "SL Source":C_RED,"T1 Source":C_GRN,
-                "Risk (₹)":C_RED,"Reward 1 (₹)":C_GRN,"Reward 2 (₹)":C_GRN,
-                "R:R (T1)":C_GOLD,"R:R (T2)":C_GOLD,
-                "Exit Date":C_CYN,"Exit Price (₹)":C_CYN,"Exit Reason":C_DIM,
-                "Actual Hold Days":C_WHT,"Trailing SL (₹)":C_ORG,
-                "Trailing Active":C_ORG,"T1 Achieved":C_GRN,"T2 Achieved":C_GOLD,
-                "P&L (₹)":C_GRN,"P&L (%)":C_GRN,"Actual R:R":C_GOLD,"Outcome":C_GRN,
-                "MFE (%)":C_GRN,"MAE (%)":C_RED,"MFE (₹)":C_GRN,"MAE (₹)":C_RED,
-                "Capture Efficiency %":C_GOLD,
-                "BB Position %":C_PURPLE,"Breakout":C_CYN,
-                "Vol Spike":C_CYN,"Range Expansion":C_CYN,
-                "Gann Sq9 Near Sup":C_GOLD,
-                "Market Regime":C_DIM,"Trend Strength":C_DIM,
-                "News Sentiment":C_CYN,"Bulk Deal Signal":C_ORG,"Bulk Net (Cr)":C_ORG,
-                "SMA20 at Entry":C_DIM,"SMA50 at Entry":C_DIM,
-                "Buy Reasons":"8fd8a0","Sell Reasons":"e08080","Ruling Planet":C_DIM,
-                "ML Direction":C_GOLD,"ML Confidence":C_GOLD,"ML Rev Price":C_GOLD,
-                "Partial Exit":C_GRN,"Partial PnL (60%)":C_GRN,
-                "Validation Regime":C_GOLD,
-            }
-            for ci,h in enumerate(headers,1):
-                c=ws2.cell(row=1,column=ci,value=h)
-                c.font=Font(name="Consolas",color=HDR_COLS.get(h,C_GOLD),bold=True,size=9)
-                c.fill=_f(C_HDR); c.alignment=_al(wrap=True); c.border=bdr
-            ws2.row_dimensions[1].height=36
+            # Sheet 3: Daily Equity Trajectory
+            ws3 = wb.create_sheet("📈 Daily Equity Curve")
+            eq_headers = ["Trade Date", "Total Equity (₹)", "Cash Balance (₹)", "Open Positions Value", "Active Count", "Drawdown %"]
+            for ci, h in enumerate(eq_headers, 1):
+                c = ws3.cell(row=1, column=ci, value=h)
+                c.font = _fn(C_CYN, True, 10); c.fill = _f(C_HDR); c.alignment = _al(); c.border = bdr
+            ws3.row_dimensions[1].height = 24
 
-            for ri,trade in enumerate(all_trades,2):
-                is_win=trade["Outcome"] in ("WIN","WIN_T2")
-                is_t2=trade["Outcome"]=="WIN_T2"
-                rf=_f("072e1a" if is_t2 else (C_WIN if is_win else C_LOSS)) if ri%2==0 \
-                   else _f("0a3d20" if is_t2 else (C_ALT if is_win else "1e0808"))
-                for ci,h in enumerate(headers,1):
-                    v=trade[h]; c=ws2.cell(row=ri,column=ci,value=v)
-                    col=C_WHT
-                    if h=="Outcome": col=("e6b800" if is_t2 else C_GRN) if is_win else C_RED
-                    elif h in ("P&L (%)","P&L (₹)","Actual R:R"): col=C_GRN if (v or 0)>0 else C_RED
-                    elif h=="MFE (%)": col=C_GRN
-                    elif h=="MAE (%)": col=C_RED
-                    elif h=="Capture Efficiency %": col=C_GRN if (v or 0)>=70 else C_GOLD if (v or 0)>=50 else C_RED
-                    elif h in ("R:R (T1)","R:R (T2)"): col=C_GRN if (v or 0)>=2 else C_GOLD if (v or 0)>=1.2 else C_RED
-                    elif h in ("T1 Achieved","T2 Achieved"): col=C_GRN if v=="Yes" else C_DIM
-                    elif h=="Trailing Active": col=C_ORG if v=="Yes" else C_DIM
-                    elif h=="BB Position %": col=C_GRN if 30<=(v or 0)<=70 else C_GOLD if (v or 0)<30 else C_RED
-                    elif h=="Breakout": col=C_GRN if v=="Yes" else C_DIM
-                    elif h=="Gann Sq9 Near Sup": col=C_GOLD if v=="Yes" else C_DIM
-                    elif h=="Tech Regime": col=C_PURPLE
-                    elif h=="Market Regime": col=C_GRN if "BULL" in str(v) else C_RED if "BEAR" in str(v) else C_DIM
-                    elif h=="Buy Reasons": col="8fd8a0"
-                    elif h=="Sell Reasons": col="e08080"
-                    c.font=Font(name="Consolas",color=col,size=8)
-                    c.fill=rf; c.border=bdr
-                    c.alignment=_al("left" if h in ("Buy Reasons","Sell Reasons","SL Source","T1 Source","Exit Reason") else "center",
-                                    wrap=h in ("Buy Reasons","Sell Reasons","SL Source","T1 Source"))
-                ws2.row_dimensions[ri].height=50 if any(len(str(trade.get(k,"")))>50
-                    for k in ("Buy Reasons","Sell Reasons")) else 18
+            for ri, eq in enumerate(eq_curve, start=2):
+                rf = _f(C_ALT if ri % 2 == 0 else C_HDR)
+                row_vals = [eq["date"], eq["equity"], eq["cash"], eq["open_value"], eq["open_positions"], eq["drawdown_pct"]]
+                for ci, val in enumerate(row_vals, 1):
+                    c = ws3.cell(row=ri, column=ci, value=val)
+                    col = C_RED if ci == 6 and val > 5 else (C_GRN if ci == 2 and val >= capital_val else C_WHT)
+                    c.font = _fn(col, False, 9); c.fill = rf; c.alignment = _al(); c.border = bdr
+                ws3.row_dimensions[ri].height = 17
 
-            COL_W={
-                "Symbol":12,"Name":26,"Sector":14,"Investment Type":13,"Tech Regime":18,"RSI at Entry":12,
-                "Analysis Date":12,"Entry Date":12,"Exit Date":12,
-                "Entry Price (₹)":14,"Stop Loss (₹)":13,"Target 1 (₹)":13,"Target 2 (₹)":13,
-                "SL Source":30,"T1 Source":30,
-                "Risk (₹)":11,"Reward 1 (₹)":12,"Reward 2 (₹)":12,
-                "R:R (T1)":10,"R:R (T2)":10,
-                "Exit Price (₹)":13,"Exit Reason":30,"Actual Hold Days":14,
-                "Trailing SL (₹)":13,"Trailing Active":13,"T1 Achieved":11,"T2 Achieved":11,
-                "P&L (₹)":11,"P&L (%)":10,"Actual R:R":13,"Outcome":12,
-                "MFE (%)":10,"MAE (%)":10,"MFE (₹)":11,"MAE (₹)":11,"Capture Efficiency %":16,
-                "BB Position %":12,"Breakout":10,"Vol Spike":10,"Range Expansion":14,
-                "Gann Sq9 Near Sup":14,
-                "Market Regime":16,"Trend Strength":13,
-                "News Sentiment":14,"Bulk Deal Signal":14,"Bulk Net (Cr)":13,
-                "SMA20 at Entry":14,"SMA50 at Entry":14,
-                "Buy Reasons":55,"Sell Reasons":50,"Ruling Planet":13,
-            }
-            for ci,h in enumerate(headers,1):
-                ws2.column_dimensions[get_column_letter(ci)].width=COL_W.get(h,14)
-            ws2.freeze_panes="A2"
-            ws2.auto_filter.ref=f"A1:{get_column_letter(len(headers))}1"
+            for ci, h in enumerate(eq_headers, 1):
+                ws3.column_dimensions[get_column_letter(ci)].width = max(len(h) + 4, 16)
 
-            # ═══════ SHEET 3: BY SYMBOL ═══════
-            ws3=wb.create_sheet("📈 By Symbol")
-            ws3.sheet_properties.tabColor="e6b800"
-            from collections import defaultdict
-            grp=defaultdict(list)
-            for t in all_trades: grp[t["Symbol"]].append(t)
-            sh3=["Symbol","Name","Sector","Trades","Wins","T2 Wins","Losses",
-                 "Win Rate","Avg P&L%","Total P&L%","Avg R:R",
-                 "T1 Rate","T2 Rate","Trailing Rate","Avg Hold Days",
-                 "Avg Acc Score","Avg MFE%","Avg MAE%","Avg Capture%",
-                 "Best Trade%","Worst Trade%","Avg News Sent","Dominant Phase"]
-            for ci,h in enumerate(sh3,1):
-                c=ws3.cell(row=1,column=ci,value=h)
-                c.font=_fn(C_GOLD,True,9);c.fill=_f(C_HDR);c.alignment=_al(wrap=True);c.border=bdr
-            ws3.row_dimensions[1].height=32
-
-            for ri,(sk,tk) in enumerate(sorted(grp.items()),2):
-                wk=[t for t in tk if t["Outcome"] in ("WIN","WIN_T2")]
-                t2k=[t for t in tk if t["Outcome"]=="WIN_T2"]
-                wr=round(len(wk)/len(tk)*100,1)
-                ap=round(sum(t["P&L (%)"] for t in tk)/len(tk),2)
-                tp=round(sum(t["P&L (%)"] for t in tk),2)
-                ar=round(sum(t["R:R (T1)"] for t in tk)/len(tk),2)
-                ah=round(sum(t["Actual Hold Days"] for t in tk)/len(tk),1)
-                t1r=f"{sum(1 for t in tk if t['T1 Achieved']=='Yes')}/{len(tk)}"
-                t2r=f"{len(t2k)}/{len(tk)}"
-                trr=f"{sum(1 for t in tk if t['Trailing Active']=='Yes')}/{len(tk)}"
-                aa=round(sum(t.get("BB Position %",50) for t in tk)/len(tk),1)
-                am=round(sum(t["MFE (%)"] for t in tk)/len(tk),2)
-                ama=round(sum(t["MAE (%)"] for t in tk)/len(tk),2)
-                ac=round(sum(t["Capture Efficiency %"] for t in tk)/len(tk),1)
-                bk=max(t["P&L (%)"] for t in tk); wsk=min(t["P&L (%)"] for t in tk)
-                nsv=[float(t["News Sentiment"]) for t in tk if t["News Sentiment"]!="N/A"]
-                ans=round(sum(nsv)/len(nsv),3) if nsv else None
-                dom_phase=Counter(t.get("Tech Regime","N/A") for t in tk).most_common(1)[0][0]
-
-                row=[sk,tk[0]["Name"],tk[0]["Sector"],len(tk),len(wk),len(t2k),len(tk)-len(wk),
-                     f"{wr}%",f"{ap:+.2f}%",f"{tp:+.1f}%",f"{ar}:1",
-                     t1r,t2r,trr,ah,aa,f"+{am}%",f"-{ama}%",f"{ac}%",
-                     f"+{bk:.1f}%",f"{wsk:.1f}%",
-                     f"{ans:+.3f}" if ans is not None else "N/A",dom_phase]
-                col=C_GRN if wr>=55 else C_RED if wr<45 else C_WHT
-                rf=_f(C_WIN if wr>=55 else C_LOSS if wr<45 else C_ALT)
-                for ci,v in enumerate(row,1):
-                    c=ws3.cell(row=ri,column=ci,value=v)
-                    c.font=Font(name="Consolas",color=col,size=9)
-                    c.fill=rf;c.border=bdr;c.alignment=_al()
-            for ci,h in enumerate(sh3,1):
-                ws3.column_dimensions[get_column_letter(ci)].width=max(len(h)+2,12)
-            ws3.freeze_panes="A2"
-
-            buf=_io_bt.BytesIO(); wb.save(buf); buf.seek(0)
-            # Return special dict — do_GET intercepts _xlsx_bytes to send raw binary
-            fname = f"Backtest_{inv_type_bt}_{start_str}_{end_str}{('_'+sym_filter) if sym_filter else ''}.xlsx"
+            buf = _io_bt.BytesIO(); wb.save(buf); buf.seek(0)
+            fname = f"TimeMachine_Backtest_{inv_type_bt}_{start_str}_{end_str}{('_'+sym_filter) if sym_filter else ''}.xlsx"
             return {"_xlsx_bytes": buf.read(), "_filename": fname}
+
 
 
 
@@ -8548,19 +7748,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # ── v3.9: Portfolio Management endpoints ──
         if ep in ("portfolio_get", "portfolio"):
             try:
-                if not self.current_user:
-                    return {
-                        "ok": True,
-                        "positions": [],
-                        "total_invested": 0.0,
-                        "total_exposure": 0.0,
-                        "realized_pnl": 0.0,
-                        "unrealized_pnl": 0.0,
-                        "trades": [],
-                        "is_guest": True
-                    }
                 conn = _db()
-                user_id = self.current_user.get("user_id") or self.current_user.get("id")
+                user_id = self.current_user.get("user_id") or self.current_user.get("id") if self.current_user else None
                 pf_id = _get_user_portfolio_id(conn, user_id)
 
                 # PHASE 1 FIX (C1): Guardian Risk Engine REMOVED from here.

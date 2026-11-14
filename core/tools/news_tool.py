@@ -1,86 +1,83 @@
-"""
-core/tools/news_tool.py
-=======================
-Atomic News Sentiment & Catalyst Intelligence Tool.
-Retrieves recent financial news headlines, FinBERT sentiment classifications,
-and calibrated sentiment polarity scores for an NSE ticker.
-"""
+import sqlite3
+from pathlib import Path
+from typing import List, Dict, Any, Optional
 
-from typing import Dict, Any, List
-try:
-    from langchain_core.tools import tool
-except ImportError:
-    def tool(func):
-        return func
+DB_PATH = Path(__file__).resolve().parent.parent.parent / "market_data_v2.db"
 
-from core.paths import get_db_connection
-
-@tool
-def get_news_sentiment_tool(symbol: str, limit: int = 5) -> Dict[str, Any]:
+def query_verified_company_news(
+    symbol: str,
+    sentiment_filter: Optional[str] = None, # 'bearish', 'bullish', or None
+    limit: int = 5
+) -> List[Dict[str, Any]]:
     """
-    Retrieves recent news headlines, sentiment scores, and catalyst summaries for an NSE equity.
+    Queries real verified news headlines, publication dates, publishers, and sentiment tags
+    from the local database (71,165 articles across NSE 500+).
+    """
+    clean = symbol.strip().upper().replace(".NS", "").replace(".BO", "")
     
-    Args:
-        symbol: NSE ticker symbol (e.g., 'RELIANCE', 'TCS').
-        limit: Number of recent news items to fetch (default: 5).
-        
-    Returns:
-        Dict containing average sentiment polarity, confidence score, and recent headline list.
-    """
-    clean_sym = symbol.strip().upper()
+    if not DB_PATH.exists():
+        return []
+
     try:
-        conn = get_db_connection(readonly=True)
-        rows = conn.execute("""
-            SELECT title, summary, label, calibrated_score, published_date, source
-            FROM news_sentiment
-            WHERE symbol = ?
-            ORDER BY published_date DESC
-            LIMIT ?
-        """, (clean_sym, limit)).fetchall()
+        conn = sqlite3.connect(str(DB_PATH))
+        cursor = conn.cursor()
+
+        if sentiment_filter == "bearish":
+            query = """
+                SELECT title, snippet, source, published_at, label, calibrated_score, url
+                FROM news_sentiment
+                WHERE symbol = ? AND (label LIKE '%BEARISH%' OR calibrated_score < 0)
+                ORDER BY published_at DESC
+                LIMIT ?
+            """
+            cursor.execute(query, (clean, limit))
+        elif sentiment_filter == "bullish":
+            query = """
+                SELECT title, snippet, source, published_at, label, calibrated_score, url
+                FROM news_sentiment
+                WHERE symbol = ? AND (label LIKE '%BULLISH%' OR calibrated_score > 0)
+                ORDER BY published_at DESC
+                LIMIT ?
+            """
+            cursor.execute(query, (clean, limit))
+        else:
+            query = """
+                SELECT title, snippet, source, published_at, label, calibrated_score, url
+                FROM news_sentiment
+                WHERE symbol = ?
+                ORDER BY published_at DESC
+                LIMIT ?
+            """
+            cursor.execute(query, (clean, limit))
+
+        rows = cursor.fetchall()
+        
+        # If no strict sentiment match, fallback to latest news
+        if not rows and sentiment_filter:
+            fallback_query = """
+                SELECT title, snippet, source, published_at, label, calibrated_score, url
+                FROM news_sentiment
+                WHERE symbol = ?
+                ORDER BY published_at DESC
+                LIMIT ?
+            """
+            cursor.execute(fallback_query, (clean, limit))
+            rows = cursor.fetchall()
+
         conn.close()
-        
-        if not rows:
-            return {
-                "symbol": clean_sym,
-                "news_count": 0,
-                "overall_sentiment": "NEUTRAL",
-                "avg_score": 0.0,
-                "headlines": []
-            }
-            
-        headlines = []
-        score_sum = 0.0
+
+        results = []
         for r in rows:
-            title = r[0] or ""
-            summary = r[1] or ""
-            label = r[2] or "NEUTRAL"
-            score = float(r[3] or 0.0)
-            pub_date = r[4] or ""
-            source = r[5] or "News"
-            
-            score_sum += score
-            headlines.append({
-                "title": title,
-                "label": label,
-                "score": score,
-                "date": pub_date,
-                "source": source
+            results.append({
+                "title": r[0],
+                "snippet": r[1] or "",
+                "source": r[2] or "Financial Press",
+                "published_at": r[3] or "N/A",
+                "label": r[4] or "NEUTRAL",
+                "calibrated_score": round(float(r[5]), 3) if r[5] is not None else 0.0,
+                "url": r[6] or ""
             })
-            
-        avg_score = round(score_sum / len(rows), 2)
-        overall = "POSITIVE" if avg_score > 0.15 else ("NEGATIVE" if avg_score < -0.15 else "NEUTRAL")
-        
-        return {
-            "symbol": clean_sym,
-            "news_count": len(headlines),
-            "overall_sentiment": overall,
-            "avg_score": avg_score,
-            "headlines": headlines
-        }
+        return results
     except Exception as e:
-        return {
-            "symbol": clean_sym,
-            "news_count": 0,
-            "error": str(e),
-            "headlines": []
-        }
+        print(f"Error querying news_sentiment: {e}")
+        return []

@@ -50,15 +50,25 @@ def init_participant_tables(conn: sqlite3.Connection):
     """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS participant_sentiment_summary (
-            trade_date              TEXT PRIMARY KEY,
-            fii_net_index_futures   INTEGER DEFAULT 0,
-            fii_index_long_pct      REAL DEFAULT 50.0,
-            client_net_index_calls  INTEGER DEFAULT 0,
-            client_net_index_puts   INTEGER DEFAULT 0,
-            pro_net_index_calls     INTEGER DEFAULT 0,
-            smart_money_bias        TEXT DEFAULT 'NEUTRAL',
-            reversal_setup          TEXT DEFAULT 'NONE',
-            computed_at             TEXT DEFAULT (datetime('now','localtime'))
+            trade_date                  TEXT PRIMARY KEY,
+            fii_net_index_futures       INTEGER DEFAULT 0,
+            fii_index_long_pct          REAL DEFAULT 50.0,
+            client_net_index_calls      INTEGER DEFAULT 0,
+            client_net_index_puts       INTEGER DEFAULT 0,
+            pro_net_index_calls         INTEGER DEFAULT 0,
+            smart_money_bias            TEXT DEFAULT 'NEUTRAL',
+            reversal_setup              TEXT DEFAULT 'NONE',
+            fii_net_stock_futures       INTEGER DEFAULT 0,
+            fii_net_notional_delta_cr   REAL DEFAULT 0.0,
+            pro_net_notional_delta_cr   REAL DEFAULT 0.0,
+            client_net_notional_delta_cr REAL DEFAULT 0.0,
+            fii_long_pct_60d_zscore     REAL DEFAULT 0.0,
+            crowding_zscore             REAL DEFAULT 0.0,
+            fii_fut_1d_change           INTEGER DEFAULT 0,
+            fii_fut_5d_change           INTEGER DEFAULT 0,
+            pro_fii_aligned             INTEGER DEFAULT 0,
+            institutional_regime        TEXT DEFAULT 'NEUTRAL',
+            computed_at                 TEXT DEFAULT (datetime('now','localtime'))
         )
     """)
     conn.execute("""
@@ -162,44 +172,157 @@ def parse_and_save_participant_data(conn: sqlite3.Connection, dt: date, df: pd.D
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, records)
 
-    # Compute Smart Money vs Retail Indicators
+    # ── Compute Institutional-Grade Smart Money Metrics ────────────────────────
     fii = summary_data.get("FII", {})
     client = summary_data.get("Client", {})
     pro = summary_data.get("Pro", {})
+    dii = summary_data.get("DII", {})
 
+    # 1. Futures Breakdown (Index + Stock Futures)
     fii_long = fii.get("fi_long", 0)
     fii_short = fii.get("fi_short", 0)
     fii_net_fut = fii_long - fii_short
     fii_long_pct = round((fii_long / (fii_long + fii_short) * 100), 2) if (fii_long + fii_short) > 0 else 50.0
 
+    fii_net_stk_fut = fii.get("fs_long", 0) - fii.get("fs_short", 0)
+    pro_net_fut = pro.get("fi_long", 0) - pro.get("fi_short", 0)
+    pro_net_stk_fut = pro.get("fs_long", 0) - pro.get("fs_short", 0)
+    client_net_fut = client.get("fi_long", 0) - client.get("fi_short", 0)
+    client_net_stk_fut = client.get("fs_long", 0) - client.get("fs_short", 0)
+
+    # 2. Options Net Positioning (Index + Stock Options)
     client_net_calls = client.get("oic_long", 0) - client.get("oic_short", 0)
     client_net_puts  = client.get("oip_long", 0) - client.get("oip_short", 0)
     pro_net_calls    = pro.get("oic_long", 0) - pro.get("oic_short", 0)
+    pro_net_puts     = pro.get("oip_long", 0) - pro.get("oip_short", 0)
+    fii_net_calls    = fii.get("oic_long", 0) - fii.get("oic_short", 0)
+    fii_net_puts     = fii.get("oip_long", 0) - fii.get("oip_short", 0)
 
-    # Classify Reversal Setups
+    # 3. Notional Rupee Delta Exposure (₹ Crore)
+    # Assumed conservative average contract multipliers:
+    # Index contract value ~ ₹12.5 Lakhs (0.125 Cr); Stock contract value ~ ₹10 Lakhs (0.10 Cr)
+    # Delta weights: Futures = 1.0, Options = 0.45
+    def calc_notional_delta_cr(net_idx_fut, net_stk_fut, net_calls, net_puts):
+        fut_delta = (net_idx_fut * 0.125) + (net_stk_fut * 0.10)
+        opt_delta = (net_calls * 0.125 * 0.45) - (net_puts * 0.125 * 0.45)
+        return round(fut_delta + opt_delta, 2)
+
+    fii_notional_cr = calc_notional_delta_cr(fii_net_fut, fii_net_stk_fut, fii_net_calls, fii_net_puts)
+    pro_notional_cr = calc_notional_delta_cr(pro_net_fut, pro_net_stk_fut, pro_net_calls, pro_net_puts)
+    client_notional_cr = calc_notional_delta_cr(client_net_fut, client_net_stk_fut, client_net_calls, client_net_puts)
+
+    # 4. Multi-Day Flow Velocity (1-day & 5-day Δ FII Futures)
+    prev_rows = conn.execute("""
+        SELECT trade_date, fii_net_index_futures 
+        FROM participant_sentiment_summary 
+        WHERE trade_date < ? 
+        ORDER BY trade_date DESC LIMIT 5
+    """, (dt_str,)).fetchall()
+
+    fii_fut_1d_change = 0
+    fii_fut_5d_change = 0
+    if len(prev_rows) >= 1:
+        fii_fut_1d_change = fii_net_fut - int(prev_rows[0][1] or 0)
+    if len(prev_rows) >= 5:
+        fii_fut_5d_change = fii_net_fut - int(prev_rows[-1][1] or 0)
+    elif len(prev_rows) > 1:
+        fii_fut_5d_change = fii_net_fut - int(prev_rows[-1][1] or 0)
+
+    # 5. Rolling 60-Day Z-Score for FII Index Long %
+    hist_60d = conn.execute("""
+        SELECT fii_index_long_pct 
+        FROM participant_sentiment_summary 
+        WHERE trade_date < ? 
+        ORDER BY trade_date DESC LIMIT 60
+    """, (dt_str,)).fetchall()
+
+    fii_long_pct_zscore = 0.0
+    if len(hist_60d) >= 15:
+        vals = [r[0] for r in hist_60d if r[0] is not None]
+        mean_val = float(np.mean(vals))
+        std_val = float(np.std(vals))
+        if std_val > 0.01:
+            fii_long_pct_zscore = round((fii_long_pct - mean_val) / std_val, 2)
+
+    # 6. Smart Money vs. Retail Crowding Z-Score
+    # Crowding = (Client Net Long Notional - Smart Money (FII+Pro) Net Long Notional)
+    crowding_val = client_notional_cr - (fii_notional_cr + pro_notional_cr)
+    hist_crowd = conn.execute("""
+        SELECT client_net_notional_delta_cr - (fii_net_notional_delta_cr + pro_net_notional_delta_cr)
+        FROM participant_sentiment_summary 
+        WHERE trade_date < ? 
+        ORDER BY trade_date DESC LIMIT 60
+    """, (dt_str,)).fetchall()
+
+    crowd_zscore = 0.0
+    if len(hist_crowd) >= 15:
+        c_vals = [r[0] for r in hist_crowd if r[0] is not None]
+        c_mean = float(np.mean(c_vals))
+        c_std = float(np.std(c_vals))
+        if c_std > 0.01:
+            crowd_zscore = round((crowding_val - c_mean) / c_std, 2)
+
+    # 7. Pro & FII Alignment Flag
+    pro_fii_aligned = 1 if (fii_net_fut > 0 and pro_net_fut > 0) or (fii_net_fut < 0 and pro_net_fut < 0) else 0
+
+    # 8. Adaptive Regime & Reversal Setup Detection
     smart_bias = "NEUTRAL"
     reversal_setup = "NONE"
+    inst_regime = "BALANCED"
 
-    if fii_long_pct <= 20.0 and client_net_puts > 150000:
+    if fii_long_pct_zscore <= -1.75 and crowd_zscore >= 1.5:
         smart_bias = "EXTREME_BULLISH_CONTRARIAN"
         reversal_setup = "CAPITULATION_BOTTOM_REVERSAL"
-    elif fii_long_pct <= 25.0:
+        inst_regime = "ACCUMULATION_SQUEEZE"
+    elif fii_long_pct_zscore <= -1.0 or (fii_fut_1d_change > 15000 and fii_long_pct < 40.0):
         smart_bias = "BULLISH_ACCUMULATION"
         reversal_setup = "SHORT_COVERING_POTENTIAL"
-    elif fii_long_pct >= 75.0 and client_net_calls > 150000:
+        inst_regime = "BULLISH_EXPANSION"
+    elif fii_long_pct_zscore >= 1.75 and crowd_zscore <= -1.5:
         smart_bias = "EXTREME_BEARISH_CONTRARIAN"
         reversal_setup = "EXHAUSTION_TOP_REVERSAL"
-    elif fii_long_pct >= 70.0:
+        inst_regime = "DISTRIBUTION_CASCADE"
+    elif fii_long_pct_zscore >= 1.0 or (fii_fut_1d_change < -15000 and fii_long_pct > 60.0):
         smart_bias = "BEARISH_DISTRIBUTION"
         reversal_setup = "LONG_UNWINDING_POTENTIAL"
+        inst_regime = "BEARISH_EXPANSION"
+    elif fii_notional_cr > 2000.0 and pro_notional_cr > 1000.0:
+        smart_bias = "BULLISH_CONTINUATION"
+        inst_regime = "INSTITUTIONAL_BID"
+    elif fii_notional_cr < -2000.0 and pro_notional_cr < -1000.0:
+        smart_bias = "BEARISH_CONTINUATION"
+        inst_regime = "INSTITUTIONAL_SUPPLY"
+
+    # Static guardrails fallback if not enough history
+    if smart_bias == "NEUTRAL":
+        if fii_long_pct <= 20.0 and client_net_puts > 150000:
+            smart_bias = "EXTREME_BULLISH_CONTRARIAN"
+            reversal_setup = "CAPITULATION_BOTTOM_REVERSAL"
+        elif fii_long_pct <= 25.0:
+            smart_bias = "BULLISH_ACCUMULATION"
+            reversal_setup = "SHORT_COVERING_POTENTIAL"
+        elif fii_long_pct >= 75.0 and client_net_calls > 150000:
+            smart_bias = "EXTREME_BEARISH_CONTRARIAN"
+            reversal_setup = "EXHAUSTION_TOP_REVERSAL"
+        elif fii_long_pct >= 70.0:
+            smart_bias = "BEARISH_DISTRIBUTION"
+            reversal_setup = "LONG_UNWINDING_POTENTIAL"
 
     conn.execute("""
         INSERT OR REPLACE INTO participant_sentiment_summary
             (trade_date, fii_net_index_futures, fii_index_long_pct,
              client_net_index_calls, client_net_index_puts, pro_net_index_calls,
-             smart_money_bias, reversal_setup)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (dt_str, fii_net_fut, fii_long_pct, client_net_calls, client_net_puts, pro_net_calls, smart_bias, reversal_setup))
+             smart_money_bias, reversal_setup,
+             fii_net_stock_futures, fii_net_notional_delta_cr, pro_net_notional_delta_cr, client_net_notional_delta_cr,
+             fii_long_pct_60d_zscore, crowding_zscore, fii_fut_1d_change, fii_fut_5d_change, pro_fii_aligned, institutional_regime)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        dt_str, fii_net_fut, fii_long_pct,
+        client_net_calls, client_net_puts, pro_net_calls,
+        smart_bias, reversal_setup,
+        fii_net_stk_fut, fii_notional_cr, pro_notional_cr, client_notional_cr,
+        fii_long_pct_zscore, crowd_zscore, fii_fut_1d_change, fii_fut_5d_change, pro_fii_aligned, inst_regime
+    ))
 
     conn.commit()
     try:

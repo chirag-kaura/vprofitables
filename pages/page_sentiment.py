@@ -455,6 +455,7 @@ HTML = r"""<!-- ═══════════ PAGE: SENTIMENT ════�
           <span><span style="display:inline-block;width:20px;height:2px;border-top:2px dashed #00d4ff;margin-right:5px;vertical-align:middle;"></span>News Sentiment Score (right ±1 axis)</span>
           <span><span style="display:inline-block;width:10px;height:10px;background:#cc88ff;border-radius:1px;margin-right:5px;vertical-align:middle;"></span>Institutional Bulk Buy</span>
           <span><span style="display:inline-block;width:10px;height:10px;background:#ff3355;border-radius:1px;margin-right:5px;vertical-align:middle;"></span>Institutional Bulk Sell</span>
+          <span><span style="display:inline-block;width:10px;height:10px;background:rgba(255,204,0,0.7);border-radius:1px;margin-right:5px;vertical-align:middle;"></span>Institutional Volume Spikes (≥1.3x)</span>
         </div>
 
         <div style="background:var(--p2);border:1px solid var(--border);position:relative;">
@@ -1055,33 +1056,67 @@ function renderSentiment(d, accData) {
     }).join('');
   }
 
-  // Structured Decision Matrix (Bug 15)
+  // Institutional Multi-Horizon Decision Matrix
   const matrixBadge = document.getElementById('sent-matrix-verdict-badge');
   const matrixContent = document.getElementById('sent-matrix-content');
   if (matrixBadge && matrixContent) {
-    const isBull = score >= 0.15;
-    const isBear = score <= -0.15;
-    const verdictTitle = isBull ? 'BULLISH CONFLUENCE' : (isBear ? 'BEARISH DEFENSIVE' : 'CONSOLIDATION / NEUTRAL');
-    matrixBadge.textContent = `VERDICT: ${verdictTitle}`;
-    matrixBadge.className = 'badge ' + (isBull ? 'bg' : (isBear ? 'br' : 'bo'));
+    const pivDetails = d.components?.pivot?.details || [];
+    const trendDetails = d.components?.trend?.details || [];
+    const isAboveSma20 = trendDetails.some(txt => txt.includes('Above SMA20'));
+    const isAboveSma50 = trendDetails.some(txt => txt.includes('Above SMA50'));
+    const rsiVal = d.rsi != null ? d.rsi : (Number((trendDetails[0] || '').match(/RSI\(14\):\s*([\d.]+)/)?.[1]) || 50);
+    const macroStructurePct = Number((pivDetails[1] || '').match(/60D Structure:\s*([\d.]+)%/)?.[1] || 50);
 
-    const confluenceScore = Math.round(Math.abs(score) * 100);
+    let verdictTitle = 'CONSOLIDATION / NEUTRAL';
+    let badgeClass = 'bo';
+    let suggestedAction = d.signal_action || 'Monitor S/R Levels';
+    let signalNarrative = d.signal || '';
+
+    // Institutional Decision Rules:
+    if (score >= 0.15) {
+      verdictTitle = 'BULLISH CONFLUENCE';
+      badgeClass = 'bg';
+    } else if (score <= -0.35) {
+      verdictTitle = 'STRUCTURAL BEARISH';
+      badgeClass = 'br';
+    } else if (isAboveSma50 && macroStructurePct >= 65 && score <= 0.05) {
+      verdictTitle = 'TACTICAL PULLBACK (ACCUMULATION ZONE)';
+      badgeClass = 'bg';
+      suggestedAction = 'Institutional Dip Buy · Accumulate near EMA support · Tight trailing stop';
+      signalNarrative = `🟢 BULLISH PRIMARY REGIME WITH MINOR TACTICAL PULLBACK — Price holds strong structural support (60D range ${macroStructurePct.toFixed(0)}% from lows, trading above SMA50). Short-term indicator weakness reflects healthy profit-taking rather than institutional distribution.`;
+    } else if (isAboveSma20 && rsiVal >= 65) {
+      // e.g. BAJAJ-AUTO: RSI 75.3 overbought momentum with short-term consolidation at resistance
+      verdictTitle = 'BULLISH MOMENTUM PAUSE (BREAKOUT WATCH)';
+      badgeClass = 'bg';
+      suggestedAction = 'Hold Core Longs · Trail Stop below ₹' + (pivDetails[0]?.match(/₹([\d,]+)/)?.[1] || 'CMP') + ' · Buy Breakout above 3D High';
+      signalNarrative = `🟢 PRIMARY MOMENTUM BULLISH — RSI (${rsiVal.toFixed(1)}) and 20-day trend structure confirm institutional accumulation. Price is pausing near short-term pivot resistance; maintain long exposure with trailing stop loss.`;
+    } else if (score <= -0.15) {
+      verdictTitle = 'BEARISH DEFENSIVE';
+      badgeClass = 'br';
+    }
+
+    matrixBadge.textContent = `VERDICT: ${verdictTitle}`;
+    matrixBadge.className = 'badge ' + badgeClass;
+
+    const lookbackLabel = document.getElementById('sent-period')?.selectedOptions?.[0]?.text || 'Tactical Swing';
+    const confluenceScore = Math.min(100, Math.max(35, Math.round((Math.abs(score) * 0.4 + (macroStructurePct / 100) * 0.3 + (rsiVal / 100) * 0.3) * 100)));
+
     matrixContent.innerHTML = `
       <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:10px;margin-bottom:10px;">
         <div style="background:var(--p2);padding:8px 10px;border-radius:3px;border:1px solid var(--border);">
           <div style="color:var(--dim);font-size:0.58rem;">EXECUTION HORIZON</div>
-          <div style="color:var(--gold);font-weight:700;font-size:0.85rem;">3D - 7D Tactical Swing</div>
+          <div style="color:var(--gold);font-weight:700;font-size:0.85rem;">${lookbackLabel}</div>
         </div>
         <div style="background:var(--p2);padding:8px 10px;border-radius:3px;border:1px solid var(--border);">
           <div style="color:var(--dim);font-size:0.58rem;">CONFLUENCE STRENGTH</div>
-          <div style="color:${isBull?'var(--green)':isBear?'var(--red)':'var(--cyan)'};font-weight:700;font-size:0.85rem;">${confluenceScore} / 100 Intensity</div>
+          <div style="color:${badgeClass==='bg'?'var(--green)':badgeClass==='br'?'var(--red)':'var(--cyan)'};font-weight:700;font-size:0.85rem;">${confluenceScore} / 100 Intensity</div>
         </div>
         <div style="background:var(--p2);padding:8px 10px;border-radius:3px;border:1px solid var(--border);">
           <div style="color:var(--dim);font-size:0.58rem;">SUGGESTED ACTION</div>
-          <div style="color:var(--white);font-weight:700;font-size:0.85rem;">${d.signal_action || 'Monitor S/R Levels'}</div>
+          <div style="color:var(--white);font-weight:700;font-size:0.85rem;">${suggestedAction}</div>
         </div>
       </div>
-      <div style="color:var(--t2);line-height:1.6;">${d.signal || ''}</div>
+      <div style="color:var(--t2);line-height:1.6;">${signalNarrative}</div>
     `;
   }
 
@@ -1372,25 +1407,114 @@ function renderExternalSentiment(d) {
     `).join('') || '<span style="color:var(--dim);font-size:0.65rem;">Balanced market news</span>';
   }
 
-  // Blended Verdict
+  // Blended Verdict: Institutional Tri-Factor Engine (Price Momentum + News Sentiment + Institutional Liquidity)
   const blendEl = document.getElementById('ext-blend-text');
   if (blendEl) {
     const ohlcScore = parseFloat(document.getElementById('sent-score-label')?.textContent || 0);
     const newsScore = score;
-    const blended   = isNaN(ohlcScore) ? newsScore : (ohlcScore * 0.60 + newsScore * 0.40);
-    const blendCol  = blended >= 0.15 ? '#00ff88' : (blended <= -0.15 ? '#ef5350' : '#7aa8c0');
-    const aligned   = (ohlcScore >= 0 && newsScore >= 0) || (ohlcScore < 0 && newsScore < 0);
+    
+    // Ingest Institutional Liquidity & Shareholding / Anomaly signals
+    let instScore = 0.0;
+    let instLabel = 'NEUTRAL / STEADY';
+    let instColor = '#7aa8c0';
+    
+    if (window._currentInstData) {
+      const idata = window._currentInstData;
+      const shSig = (idata.sh_signal || '').toUpperCase();
+      const anomalies = idata.anomalies || [];
+      const recentAnomalies = anomalies.slice(0, 5);
+      const accCount = recentAnomalies.filter(a => a.signal === 'ACCUMULATION').length;
+      const distCount = recentAnomalies.filter(a => a.signal === 'DISTRIBUTION').length;
+      
+      if (shSig === 'BULLISH' || accCount >= 2) {
+        instScore = Math.min(1.0, 0.35 + accCount * 0.15);
+        instLabel = accCount >= 2 ? `ACCUMULATION (${accCount} Spikes)` : 'INSTITUTIONAL ACCUMULATION';
+        instColor = '#00ff88';
+      } else if (shSig === 'BEARISH' || distCount >= 2) {
+        instScore = Math.max(-1.0, -0.35 - distCount * 0.15);
+        instLabel = distCount >= 2 ? `DISTRIBUTION (${distCount} Climax)` : 'INSTITUTIONAL DISTRIBUTION';
+        instColor = '#ef5350';
+      } else if (accCount > distCount) {
+        instScore = 0.20;
+        instLabel = 'MILD ACCUMULATION';
+        instColor = '#26a69a';
+      } else if (distCount > accCount) {
+        instScore = -0.20;
+        instLabel = 'MILD DISTRIBUTION';
+        instColor = '#ff3355';
+      }
+    }
+    
+    // Tri-Factor Blended Weighting: 40% Price Action, 30% News Intelligence, 30% Institutional Flow
+    const ohlcClean = isNaN(ohlcScore) ? 0.0 : ohlcScore;
+    const blended = (ohlcClean * 0.40) + (newsScore * 0.30) + (instScore * 0.30);
+    const blendCol = blended >= 0.15 ? '#00ff88' : (blended <= -0.15 ? '#ef5350' : '#7aa8c0');
+    
+    // Quantitative Regime Archetype Detection (BlackRock / Bloomberg Event-Driven standard)
+    let regimeTitle = '';
+    let regimeDesc = '';
+    let regimeBg = '';
+    let regimeBorder = '';
+    
+    if (ohlcClean >= 0.15 && newsScore >= 0.10 && instScore >= 0) {
+      regimeTitle = '🟢 CONVERGENT BREAKOUT SURGE (HIGH CONFIDENCE)';
+      regimeDesc = 'Price momentum, external news catalysts, and institutional liquidity are fully synchronized. Optimal conditions for positional trend continuation with trailing stops.';
+      regimeBg = 'rgba(0,255,136,0.06)';
+      regimeBorder = '#00ff88';
+    } else if (ohlcClean <= -0.15 && newsScore <= -0.10 && instScore <= 0) {
+      regimeTitle = '🔴 INSTITUTIONAL LIQUIDATION / DOWNWARD EXPANSION';
+      regimeDesc = 'Negative news headlines confirmed by technical price breakdown and institutional supply expansion. Long exposure should be strictly protected or hedged.';
+      regimeBg = 'rgba(239,83,80,0.06)';
+      regimeBorder = '#ef5350';
+    } else if (newsScore < -0.15 && (ohlcClean >= 0 || instScore > 0.10)) {
+      regimeTitle = '🛡️ INSTITUTIONAL ABSORPTION (SMART MONEY BUYING BAD NEWS)';
+      regimeDesc = 'Headline sentiment is defensive or negative, BUT institutional liquidity footprint and technical price action are holding firm. Suggests institutional accumulation into headline weakness.';
+      regimeBg = 'rgba(0,212,255,0.06)';
+      regimeBorder = '#00d4ff';
+    } else if (newsScore > 0.20 && (ohlcClean < -0.10 || instScore < -0.10)) {
+      regimeTitle = '⚠️ EUPHORIC DISTRIBUTION RISK (BULL TRAP CONCERN)';
+      regimeDesc = 'Positive media hype or retail enthusiasm is failing to lift price, accompanied by quiet institutional supply or profit booking. Exercise strict risk-reward discipline.';
+      regimeBg = 'rgba(255,204,0,0.06)';
+      regimeBorder = '#ffcc00';
+    } else if (Math.abs(ohlcClean) < 0.15 && Math.abs(newsScore) < 0.15) {
+      regimeTitle = '⚖️ VOLATILITY COMPRESSION / EQUILIBRIUM PHASE';
+      regimeDesc = 'Market in consolidation mode near primary structural moving averages. Await a high-volume directional trigger before expanding risk capital.';
+      regimeBg = 'rgba(122,168,192,0.06)';
+      regimeBorder = '#7aa8c0';
+    } else {
+      regimeTitle = blended >= 0 ? '📈 TACTICAL BULLISH BIAS' : '📉 TACTICAL DEFENSIVE BIAS';
+      regimeDesc = 'Mild directional tilt with partial confluence across factors. Respect 20-DMA support and ATR bands.';
+      regimeBg = blended >= 0 ? 'rgba(38,166,154,0.06)' : 'rgba(255,51,85,0.06)';
+      regimeBorder = blended >= 0 ? '#26a69a' : '#ff3355';
+    }
 
     blendEl.innerHTML = `
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:10px;">
-        <div class="stat" style="padding:8px;"><span class="val" style="font-size:1.1rem;color:var(--cyan);">${ohlcScore >= 0 ? '+' : ''}${ohlcScore.toFixed(2)}</span><span class="lbl">PRICE MOMENTUM</span></div>
-        <div class="stat" style="padding:8px;"><span class="val" style="font-size:1.1rem;color:${color};">${newsScore >= 0 ? '+' : ''}${newsScore.toFixed(3)}</span><span class="lbl">NEWS SENTIMENT</span></div>
-        <div class="stat" style="padding:8px;"><span class="val" style="font-size:1.1rem;color:${blendCol};">${blended >= 0 ? '+' : ''}${blended.toFixed(3)}</span><span class="lbl">BLENDED MATRIX</span></div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px;">
+        <div class="stat" style="padding:10px 8px;">
+          <span class="val" style="font-size:1.15rem;color:var(--cyan);">${ohlcClean >= 0 ? '+' : ''}${ohlcClean.toFixed(2)}</span>
+          <span class="lbl">PRICE MOMENTUM (40%)</span>
+        </div>
+        <div class="stat" style="padding:10px 8px;">
+          <span class="val" style="font-size:1.15rem;color:${color};">${newsScore >= 0 ? '+' : ''}${newsScore.toFixed(3)}</span>
+          <span class="lbl">NEWS SENTIMENT (30%)</span>
+        </div>
+        <div class="stat" style="padding:10px 8px;">
+          <span class="val" style="font-size:1.15rem;color:${instColor};">${instScore >= 0 ? '+' : ''}${instScore.toFixed(2)}</span>
+          <span class="lbl">INSTITUTIONAL FLOW (30%)</span>
+        </div>
+        <div class="stat" style="padding:10px 8px;border:1px solid ${blendCol};background:rgba(0,0,0,0.25);">
+          <span class="val" style="font-size:1.25rem;color:${blendCol};font-weight:900;">${blended >= 0 ? '+' : ''}${blended.toFixed(3)}</span>
+          <span class="lbl" style="color:${blendCol};font-weight:700;">TRI-FACTOR BLEND</span>
+        </div>
       </div>
-      <div style="padding:10px 12px;background:${aligned?'rgba(0,255,136,0.05)':'rgba(255,204,0,0.05)'};border-left:3px solid ${aligned?'#26a69a':'#ffcc00'};font-size:0.75rem;line-height:1.6;">
-        ${aligned
-          ? `<b style="color:#26a69a">SIGNALS CONVERGENT:</b> Technical price action and news sentiment both support the same directional impulse, providing high statistical execution confidence.`
-          : `<b style="color:#ffcc00">DIVERGENCE ACTIVE:</b> Price momentum and external news are giving contradictory signals. This typically precedes an exhaustion reversal or tactical pullback.`}
+      
+      <div style="padding:12px 14px;background:${regimeBg};border-left:4px solid ${regimeBorder};border-radius:3px;">
+        <div style="font-family:Share Tech Mono,monospace;font-size:0.75rem;font-weight:700;color:${regimeBorder};margin-bottom:4px;letter-spacing:0.5px;">
+          ${regimeTitle}
+        </div>
+        <div style="font-size:0.75rem;line-height:1.6;color:var(--text);">
+          ${regimeDesc}
+        </div>
       </div>`;
   }
 
@@ -1436,30 +1560,90 @@ function renderHeadlines(filter) {
     return;
   }
 
-  el.innerHTML = items.map(h => {
-    const col = h.color || '#7aa8c0';
+  el.innerHTML = items.map((h, idx) => {
+    const col = h.color || (h.score >= 0.1 ? '#26a69a' : (h.score <= -0.1 ? '#ef5350' : '#7aa8c0'));
     const barW = Math.round(((h.score + 1) / 2) * 100);
     const hasUrl = h.url && h.url.startsWith('http');
     const badgeClass = h.score >= 0.1 ? 'bg' : (h.score <= -0.1 ? 'br' : 'bd');
+    const cardId = `hl-intel-${idx}`;
+    const whatHappened = h.what_happened || h.snippet || h.title;
+    const whyItMatters = h.why_it_matters || 'Direct operational and margin catalyst for this instrument.';
+    const quantCheck = h.quant_check || 'Tracking quantitative price action relative to market benchmark.';
+    
+    // Institutional Impact Badge & Volume Anomaly Indicator
+    const impactLabel = h.impact_label || (h.score >= 0.1 ? 'Positive Catalyst' : (h.score <= -0.1 ? 'Negative Catalyst' : 'General Update'));
+    const tier = h.tier || 2;
+    const tierBg = tier === 1 ? 'rgba(255,170,0,0.15)' : 'rgba(0,212,255,0.08)';
+    const tierCol = tier === 1 ? 'var(--gold)' : 'var(--cyan)';
+    const tierBorder = tier === 1 ? 'rgba(255,170,0,0.35)' : 'rgba(0,212,255,0.2)';
+    
+    const volRatio = parseFloat(h.vol_ratio || 1.0);
+    const hasVolAnomaly = volRatio >= 1.25;
+
     return `
-      <div style="background:var(--p2);border:1px solid var(--border);border-radius:4px;padding:10px 12px;margin:6px 10px;border-left:3px solid ${col};cursor:${hasUrl?'pointer':'default'};"
-        onclick="${hasUrl ? `window.open('${h.url.replace(/'/g,"\\'")}','_blank')` : ''}">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;font-family:Share Tech Mono,monospace;font-size:0.6rem;">
-          <span style="color:var(--dim);">${h.source || 'Financial Media'}</span>
-          <span class="badge ${badgeClass}" style="padding:1px 5px;font-size:0.55rem;">${h.label}</span>
-        </div>
-        <h4 style="font-size:0.75rem;line-height:1.4;margin:2px 0 4px;color:var(--white);">${h.title}</h4>
-        <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
-          <span style="font-family:Share Tech Mono,monospace;font-size:0.65rem;font-weight:700;color:${col};min-width:44px;">
-            ${h.score >= 0 ? '+' : ''}${h.score.toFixed(2)}
-          </span>
-          <div style="flex:1;height:4px;background:rgba(255,255,255,0.04);border-radius:2px;overflow:hidden;">
-            <div style="width:${barW}%;height:100%;background:${col};border-radius:2px;"></div>
+      <div style="background:var(--p2);border:1px solid var(--border);border-radius:4px;padding:10px 12px;margin:6px 10px;border-left:3px solid ${col};">
+        <div style="cursor:pointer;" onclick="toggleHeadlineIntel('${cardId}')">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-family:Share Tech Mono,monospace;font-size:0.6rem;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="color:var(--dim);">${h.source || 'Financial Media'}</span>
+              <span style="background:${tierBg};color:${tierCol};border:1px solid ${tierBorder};padding:1px 6px;border-radius:3px;font-size:0.55rem;font-weight:700;">${impactLabel.toUpperCase()}</span>
+              ${hasVolAnomaly ? `<span style="background:rgba(255,51,85,0.12);color:#ff3355;border:1px solid rgba(255,51,85,0.3);padding:1px 5px;border-radius:3px;font-size:0.55rem;font-weight:700;">🔥 ${volRatio.toFixed(1)}x VOL</span>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="badge ${badgeClass}" style="padding:1px 5px;font-size:0.55rem;">${h.label}</span>
+              <span id="${cardId}-chevron" style="color:var(--cyan);font-size:0.6rem;background:rgba(0,212,255,0.08);padding:1px 6px;border-radius:3px;border:1px solid rgba(0,212,255,0.2);">▼ ANALYSIS</span>
+            </div>
           </div>
-          <span style="font-family:Share Tech Mono,monospace;font-size:0.58rem;color:var(--dim);">${h.published || ''}</span>
+          <h4 style="font-size:0.78rem;line-height:1.4;margin:2px 0 6px;color:var(--white);font-weight:600;">${h.title}</h4>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+            <span style="font-family:Share Tech Mono,monospace;font-size:0.65rem;font-weight:700;color:${col};min-width:44px;">
+              ${h.score >= 0 ? '+' : ''}${h.score.toFixed(2)}
+            </span>
+            <div style="flex:1;height:4px;background:rgba(255,255,255,0.04);border-radius:2px;overflow:hidden;">
+              <div style="width:${barW}%;height:100%;background:${col};border-radius:2px;"></div>
+            </div>
+            <span style="font-family:Share Tech Mono,monospace;font-size:0.58rem;color:var(--dim);">${h.published || ''}</span>
+          </div>
+        </div>
+
+        <!-- Embedded In-App Intelligence Drawer -->
+        <div id="${cardId}" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-family:sans-serif;">
+          <div style="display:grid;grid-template-columns:1fr;gap:8px;font-size:0.72rem;line-height:1.5;">
+            
+            <div style="background:rgba(0,0,0,0.25);padding:8px 10px;border-radius:4px;border-left:2px solid var(--cyan);">
+              <div style="font-family:Share Tech Mono,monospace;font-size:0.62rem;color:var(--cyan);font-weight:700;letter-spacing:1px;margin-bottom:2px;">
+                📍 WHAT HAPPENED
+              </div>
+              <div style="color:var(--text);">${whatHappened}</div>
+            </div>
+
+            <div style="background:rgba(0,0,0,0.25);padding:8px 10px;border-radius:4px;border-left:2px solid var(--gold);">
+              <div style="font-family:Share Tech Mono,monospace;font-size:0.62rem;color:var(--gold);font-weight:700;letter-spacing:1px;margin-bottom:2px;">
+                ⚡ WHY IT MATTERS
+              </div>
+              <div style="color:var(--text);">${whyItMatters}</div>
+            </div>
+
+            <div style="background:rgba(0,212,255,0.05);padding:8px 10px;border-radius:4px;border:1px solid rgba(0,212,255,0.25);">
+              <div style="font-family:Share Tech Mono,monospace;font-size:0.62rem;color:var(--cyan);font-weight:700;letter-spacing:1px;margin-bottom:2px;">
+                💡 VPROFITABLES QUANT CHECK
+              </div>
+              <div style="color:var(--white);font-weight:500;">${quantCheck}</div>
+            </div>
+
+          </div>
+          ${hasUrl ? `
+          <div style="margin-top:6px;text-align:right;">
+            <a href="${h.url}" target="_blank" rel="noopener noreferrer" style="font-family:Share Tech Mono,monospace;font-size:0.58rem;color:var(--dim);text-decoration:none;" onclick="event.stopPropagation();">
+              Publisher Reference ↗
+            </a>
+          </div>` : ''}
         </div>
       </div>`;
   }).join('');
+
+
+
 }
 
 
@@ -1497,6 +1681,12 @@ async function loadTripleChart(sym) {
     const instD  = instRes.status  === 'fulfilled' ? instRes.value  : {};
     const newsD  = newsRes.status  === 'fulfilled' ? newsRes.value  : {};
     const priceD = priceRes.status === 'fulfilled' ? priceRes.value : {};
+
+    // Cache institutional data globally so renderExternalSentiment can ingest it for Tri-Factor blend
+    window._currentInstData = instD;
+    if (_extData) {
+      renderExternalSentiment(_extData);
+    }
 
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
@@ -1547,6 +1737,7 @@ function _drawUnifiedChart(instD, newsD, priceD) {
   Object.entries(instD.deal_map || {}).forEach(([dt, dm]) => {
     dealMap[dt] = (dm.buy_qty || 0) - (dm.sell_qty || 0);
   });
+  const anomalyMap = instD.anomaly_map || {};
   const newsMap = {};
   (newsD.trend || []).forEach(r => {
     newsMap[r.pub_date] = r.avg_effective != null ? r.avg_effective : (r.avg_raw || 0);
@@ -1573,12 +1764,40 @@ function _drawUnifiedChart(instD, newsD, priceD) {
   ctx.beginPath(); ctx.moveTo(PAD.l, midY); ctx.lineTo(PAD.l + CW, midY); ctx.stroke();
   ctx.setLineDash([]);
 
-  // Bulk Deal Bars
-  const barW = Math.max(1.5, (CW / N) * 0.55);
+  // 1. Institutional Volume Anomaly & Climax Bars (at bottom of chart)
+  const volAnomalies = (priceD.vol_anomalies || []).slice(-_tcDays);
+  const maxVolAnom = Math.max(...volAnomalies.map(v => v || 1.0), 2.5);
+  const barW = Math.max(2.0, (CW / N) * 0.65);
+  
+  dates.forEach((d, i) => {
+    const anomRatio = volAnomalies[i] || 1.0;
+    const anomObj = anomalyMap[d];
+    const isHighVol = anomRatio >= 1.25 || !!anomObj;
+    
+    // Bottom volume bar height (up to 25% of chart height)
+    const vHeight = Math.min(CH * 0.25, (anomRatio / maxVolAnom) * (CH * 0.25));
+    const vx = xOf(i) - barW / 2;
+    const vy = PAD.t + CH - vHeight;
+    
+    if (isHighVol) {
+      if (anomObj && anomObj.signal === 'ACCUMULATION') {
+        ctx.fillStyle = 'rgba(0,255,136,0.65)';
+      } else if (anomObj && anomObj.signal === 'DISTRIBUTION') {
+        ctx.fillStyle = 'rgba(255,51,85,0.65)';
+      } else {
+        ctx.fillStyle = 'rgba(255,204,0,0.60)';
+      }
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    }
+    ctx.fillRect(vx, vy, barW, vHeight);
+  });
+
+  // 2. Discrete Bulk / Block Deal Markers
   dealVals.forEach((v, i) => {
     if (v !== 0) {
       const barH = Math.abs(v) * bdScale;
-      ctx.fillStyle = v > 0 ? 'rgba(204,136,255,0.6)' : 'rgba(255,51,85,0.6)';
+      ctx.fillStyle = v > 0 ? 'rgba(204,136,255,0.85)' : 'rgba(255,51,85,0.85)';
       ctx.fillRect(xOf(i) - barW / 2, v > 0 ? midY - barH : midY, barW, barH);
     }
   });
@@ -1641,21 +1860,41 @@ function _drawUnifiedChart(instD, newsD, priceD) {
     }
   });
 
-  // Automated Divergence Detection (Bug 19)
-  const pDelta = (prices[N - 1] - prices[0]) / Math.max(1, prices[0]);
-  const validNews = newsVals.filter(v => v !== null);
-  const nDelta = validNews.length >= 2 ? (validNews[validNews.length - 1] - validNews[0]) : 0;
+  // Automated Divergence & Institutional Confluence Detection (Institutional Rolling Window)
+  const windowK = Math.min(14, Math.floor(N / 2));
+  const recentPrices = prices.slice(-windowK);
+  const pDelta = (recentPrices[recentPrices.length - 1] - recentPrices[0]) / Math.max(1, recentPrices[0]);
+  
+  const recentNews = newsVals.slice(-windowK).filter(v => v !== null);
+  const nDelta = recentNews.length >= 2 ? (recentNews[recentNews.length - 1] - recentNews[0]) : 0;
+  
+  // Check volume anomalies & deal flows in recent window
+  const recentDates = dates.slice(-windowK);
+  let recentDealsNet = 0;
+  let recentAnomCount = 0;
+  recentDates.forEach(dt => {
+    if (dealMap[dt]) recentDealsNet += dealMap[dt];
+    if (anomalyMap[dt]) recentAnomCount++;
+  });
   
   const divBadge = document.getElementById('sent-divergence-badge');
   if (divBadge) {
-    if (pDelta < -0.015 && nDelta > 0.15) {
-      divBadge.textContent = '▲ BULLISH DIVERGENCE: News Rising vs Price Dipping';
+    if (pDelta < -0.015 && nDelta > 0.12) {
+      divBadge.textContent = recentAnomCount > 0 
+        ? '▲ BULLISH ABSORPTION: News Rising & Inst Accumulation vs Price Dip'
+        : '▲ BULLISH DIVERGENCE: News Rising vs Price Dipping';
       divBadge.className = 'badge bg';
-    } else if (pDelta > 0.015 && nDelta < -0.15) {
+    } else if (pDelta > 0.015 && nDelta < -0.12) {
       divBadge.textContent = '▼ BEARISH DIVERGENCE: Price Rising vs News Deteriorating';
       divBadge.className = 'badge br';
+    } else if (pDelta > 0.015 && nDelta > 0.05) {
+      divBadge.textContent = '🟢 HIGH CONFLUENCE: Price & News Momentum Fully Aligned';
+      divBadge.className = 'badge bg';
+    } else if (pDelta < -0.015 && nDelta < -0.05) {
+      divBadge.textContent = '🔴 BEARISH ALIGNMENT: Price & News Sentiment Trending Lower';
+      divBadge.className = 'badge br';
     } else {
-      divBadge.textContent = '🟢 CONFLUENCE: Price & News Direction Aligned';
+      divBadge.textContent = '⚪ CONSOLIDATION / NEUTRAL REGIME';
       divBadge.className = 'badge bo';
     }
   }
@@ -1683,12 +1922,20 @@ function _drawUnifiedChart(instD, newsD, priceD) {
     const price = prices[idx];
     const deal  = dealMap[dt] || 0;
     const news  = newsMap[dt];
+    const anomRatio = volAnomalies[idx] || 1.0;
+    const anomObj = anomalyMap[dt];
+    
     const tip   = document.getElementById('unified-tooltip');
     if (tip) {
       const parts = [`<b>${dt}</b>`];
       if (price) parts.push(`Price: <b style="color:#26a69a">₹${price.toLocaleString('en-IN',{maximumFractionDigits:0})}</b>`);
       if (news != null) parts.push(`News: <b style="color:#00d4ff">${news >= 0 ? '+' : ''}${news.toFixed(3)}</b>`);
       if (deal !== 0) parts.push(`BD Net: <b style="color:${deal>0?'#cc88ff':'#ff3355'}">${deal>0?'+':''}${deal.toLocaleString()}</b>`);
+      if (anomRatio >= 1.25 || anomObj) {
+        const sigLbl = anomObj ? anomObj.signal : 'VOLUME SPIKE';
+        const sigCol = sigLbl === 'ACCUMULATION' ? '#00ff88' : (sigLbl === 'DISTRIBUTION' ? '#ff3355' : '#ffcc00');
+        parts.push(`Vol: <b style="color:${sigCol}">🔥 ${anomRatio.toFixed(1)}x (${sigLbl})</b>`);
+      }
       tip.innerHTML = parts.join(' | ');
       tip.style.display = 'block';
     }
@@ -1719,6 +1966,20 @@ window._resNavHook = function(page) {
   if (page === 'sentiment') {
     initSentimentPage();
     setTimeout(showGeneralOverview, 150);
+  }
+};
+
+window.toggleHeadlineIntel = function(id) {
+  const el = document.getElementById(id);
+  const ch = document.getElementById(id + '-chevron');
+  if (!el) return;
+  const isHidden = window.getComputedStyle(el).display === 'none';
+  if (isHidden) {
+    el.style.display = 'block';
+    if (ch) ch.textContent = '▲ COLLAPSE';
+  } else {
+    el.style.display = 'none';
+    if (ch) ch.textContent = '▼ ANALYSIS';
   }
 };
 """

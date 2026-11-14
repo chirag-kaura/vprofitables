@@ -29,7 +29,7 @@ DB_PATH  = os.path.join(BASE_DIR, "market_data_v2.db")
 sys.path.insert(0, BASE_DIR)
 from data.instruments import ALL_INSTRUMENTS, get_instrument
 from core.gann_math import nearest_sq9, sq9_levels
-from core.continuation_deep_engine import predict_continuation_probability
+from core.swing_engine import predict_swing
 
 def _conn():
     conn = sqlite3.connect(DB_PATH, timeout=15)
@@ -252,19 +252,36 @@ def scan_trend_pullbacks(symbol: Optional[str] = None, horizon: str = "swing", m
                 confidence += 5
                 reasons.append(f"Confluence with Gann Sq9 Level (₹{sq9_sup:,.2f})")
 
-            # Deep Learning & ML Continuation Probability (Ensemble: XGBoost + PyTorch MLP)
+            # Institutional Microstructure & Gamma Surface Edge (Swing Engine)
             ai_continuation_prob = 0.50
             ai_verdict = "MODERATE_CONTINUATION"
             try:
-                ai_res = predict_continuation_probability(sym, dates_s[-1])
-                if ai_res.get("ok"):
-                    ai_continuation_prob = float(ai_res.get("continuation_prob", 0.50))
-                    ai_verdict = ai_res.get("verdict", "MODERATE_CONTINUATION")
-                    if ai_continuation_prob >= 0.65:
-                        confidence += 8
-                        reasons.append(f"AI Deep Learning Edge: {int(ai_continuation_prob*100)}% continuation probability ({ai_verdict})")
-                    elif ai_continuation_prob < 0.40:
-                        confidence -= 10
+                sw_res = predict_swing(
+                    symbol=sym,
+                    date_str=dates_s[-1],
+                    closes=closes_s,
+                    highs=highs_s,
+                    lows=lows_s,
+                    volumes=volumes_s
+                )
+                ir_score = float(sw_res.get("information_ratio", 0.0))
+                g_regime = sw_res.get("gamma_regime", "NEUTRAL")
+                
+                # Higher IR and Long Gamma confirms trend continuation liquidity
+                if g_regime == "LONG_GAMMA":
+                    ai_continuation_prob = min(0.95, 0.60 + (ir_score * 0.08))
+                    ai_verdict = "LONG_GAMMA_EXPANSION"
+                    confidence += 8
+                    reasons.append(f"Institutional Gamma Buffer: LONG_GAMMA with IR {ir_score:.2f}")
+                elif ir_score >= 1.25:
+                    ai_continuation_prob = min(0.85, 0.55 + (ir_score * 0.06))
+                    ai_verdict = "HIGH_INFORMATION_RATIO"
+                    confidence += 5
+                    reasons.append(f"Institutional Microstructure Edge: High IR {ir_score:.2f}")
+                elif g_regime == "SHORT_GAMMA":
+                    ai_continuation_prob = 0.30
+                    ai_verdict = "SHORT_GAMMA_CASCADE_RISK"
+                    confidence -= 10
             except Exception:
                 pass
 

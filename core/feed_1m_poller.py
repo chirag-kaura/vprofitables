@@ -48,7 +48,17 @@ def fetch_and_store_1m_data(symbols: list[str]):
             # Keep only necessary columns
             df = df[['symbol', 'datetime', 'open', 'high', 'low', 'close', 'volume']]
             
-            # Insert into DuckDB
+            # System Design: Stream latest candle event to Redpanda topic 'market.ticks'
+            try:
+                from core.streaming import publish_event
+                if not df.empty:
+                    latest_candle = df.iloc[-1].to_dict()
+                    latest_candle["datetime"] = str(latest_candle["datetime"])
+                    publish_event("market.ticks", key=clean_symbol, payload=latest_candle)
+            except Exception as _pe:
+                logging.debug(f"Streaming dispatch error (falling back to direct): {_pe}")
+
+            # Store in DuckDB timeseries
             insert_1m_data(df)
             logging.info(f"Updated 1m data for {clean_symbol} ({len(df)} rows)")
             

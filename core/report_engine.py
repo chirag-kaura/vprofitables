@@ -446,7 +446,7 @@ def _build_simons(quant_data: dict) -> dict:
     lines = []
     lines.append(
         f"Simons quant analysis classifies this instrument in {desc}. "
-        + (f"Confidence: {int(conf*100)}%." if conf else "")
+        + (f"Confidence: {int(conf if conf > 1.0 else conf * 100)}%." if conf else "")
     )
     if advice:
         lines.append(advice)
@@ -486,11 +486,21 @@ def _build_fundamental(fund_data: dict, sym: str) -> dict:
         }
 
     tgt = fund_data.get("target", fund_data)
-    pe       = tgt.get("pe_ratio")   or fund_data.get("pe_ratio")
-    roe      = tgt.get("roe")        or fund_data.get("roe")
-    debt_eq  = tgt.get("debt_eq")    or fund_data.get("debt_eq")
-    rev_gr   = tgt.get("revenue_growth") or fund_data.get("revenue_growth")
-    earn_gr  = tgt.get("earnings_growth") or fund_data.get("earnings_growth")
+    _ratios  = tgt.get("ratios", {}) if isinstance(tgt.get("ratios"), dict) else {}
+    _fmt_r   = tgt.get("formatted", {}) if isinstance(tgt.get("formatted"), dict) else {}
+    pe       = tgt.get("pe_ratio")   or _ratios.get("trailingPE") or _ratios.get("pe")     or fund_data.get("pe_ratio")
+    roe      = tgt.get("roe")        or _ratios.get("returnOnEquity") or _ratios.get("roe")    or fund_data.get("roe")
+    debt_eq  = tgt.get("debt_eq")    or _ratios.get("debtToEquity") or _ratios.get("de")     or fund_data.get("debt_eq")
+    rev_gr   = tgt.get("revenue_growth") or _ratios.get("revenueGrowth") or _ratios.get("rev_g") or fund_data.get("revenue_growth")
+    earn_gr  = tgt.get("earnings_growth") or _ratios.get("earningsGrowth") or _ratios.get("eps_g") or fund_data.get("earnings_growth")
+
+    # If roe or growth is passed as a decimal ratio (e.g. 0.15 for 15%), scale to percent
+    if roe is not None and abs(float(roe)) <= 1.0 and float(roe) != 0:
+        roe = float(roe) * 100
+    if rev_gr is not None and abs(float(rev_gr)) <= 1.0 and float(rev_gr) != 0:
+        rev_gr = float(rev_gr) * 100
+    if earn_gr is not None and abs(float(earn_gr)) <= 1.0 and float(earn_gr) != 0:
+        earn_gr = float(earn_gr) * 100
     sigs     = fund_data.get("fundamental_signals", [])
     peers    = fund_data.get("peers", [])
 

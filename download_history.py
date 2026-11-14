@@ -329,10 +329,12 @@ def _df_to_rows(df, yf_sym=None) -> list:
     return rows
 
 
-def download_batch(sym_to_yf: dict, start: date) -> dict:
+def download_batch(sym_to_yf: dict, start: date, end: Optional[date] = None) -> dict:
     """
     Download a batch of symbols in ONE yf.download() HTTP request.
     sym_to_yf: {our_symbol: yfinance_ticker}
+    start: start date for data
+    end: optional end date (defaults to tomorrow if None for EOD completeness)
     Returns: {our_symbol: [rows]}
     """
     try:
@@ -344,25 +346,55 @@ def download_batch(sym_to_yf: dict, start: date) -> dict:
     yf_to_sym  = {v: k for k, v in sym_to_yf.items()}
     yf_tickers = list(sym_to_yf.values())
     eff_start  = max(start, YF_MIN_DATE).isoformat()
+    eff_end    = (end or (date.today() + timedelta(days=1))).isoformat()
+
+    # Determine whether this is a short incremental top-up vs full history
+    is_topup = (date.today() - max(start, YF_MIN_DATE)).days <= 45
 
     df = None
     with _Silence():
         try:
             kwargs = dict(
                 tickers     = " ".join(yf_tickers),
-                period      = "max",          # bypass Yahoo date-range rate limiting
                 auto_adjust = True,
                 actions     = False,
                 progress    = False,
                 threads     = True,
                 group_by    = "ticker",
             )
+            if is_topup:
+                kwargs["start"] = eff_start
+                kwargs["end"]   = eff_end
+            else:
+                kwargs["period"] = "max"
+
             try:
                 df = yf.download(**kwargs, multi_level_index=True)
             except TypeError:
                 df = yf.download(**kwargs)
         except Exception:
             pass
+
+    if df is None or (hasattr(df, "empty") and df.empty):
+        # Fallback to period='max' only if explicit date range failed
+        if is_topup:
+            with _Silence():
+                try:
+                    kwargs_fallback = dict(
+                        tickers=" ".join(yf_tickers),
+                        period="max",
+                        auto_adjust=True,
+                        actions=False,
+                        progress=False,
+                        threads=True,
+                        group_by="ticker",
+                    )
+                    try:
+                        df = yf.download(**kwargs_fallback, multi_level_index=True)
+                    except TypeError:
+                        df = yf.download(**kwargs_fallback)
+                except Exception:
+                    pass
 
     if df is None or (hasattr(df, "empty") and df.empty):
         return {}
@@ -392,8 +424,8 @@ TICKER_FALLBACKS = {
 def download_individual(our_sym: str, yf_sym: str, start: date) -> list:
     """
     Download one symbol with Ticker.history() — retry + exponential backoff.
-    Tries period='max' first (bypasses date-range rate limit),
-    falls back to explicit start= date query.
+    Intelligently checks if this is an incremental top-up (<= 45 days) to request
+    an explicit date range first, falling back to period='max' only if needed.
     """
     try:
         import yfinance as yf
@@ -402,35 +434,37 @@ def download_individual(our_sym: str, yf_sym: str, start: date) -> list:
 
     eff_start = max(start, YF_MIN_DATE).isoformat()
     end_str   = (date.today() + timedelta(days=1)).isoformat()
+    is_topup  = (date.today() - max(start, YF_MIN_DATE)).days <= 45
 
     candidates = [yf_sym] + [alt for alt in TICKER_FALLBACKS.get(yf_sym, []) if alt != yf_sym]
 
     for ticker in candidates:
         for attempt in range(3):
             if attempt > 0:
-                wait = 5 * (2 ** attempt) + random.uniform(0, 3)   # 10s, 20s + jitter
+                wait = 4 * (2 ** attempt) + random.uniform(0, 2)
                 _log(f"    Retry {attempt}/3 for {our_sym} [{ticker}] (wait {wait:.1f}s)...")
                 time.sleep(wait)
 
-            # Attempt 1: period=max (best — no date-range throttle)
+            # In top-up mode, try date range first (avoids multi-MB 24-year payload)
+            if is_topup:
+                with _Silence():
+                    try:
+                        df = yf.Ticker(ticker).history(start=eff_start, end=end_str,
+                                                        auto_adjust=True, actions=False)
+                        if df is not None and not df.empty:
+                            rows = _df_to_rows(df)
+                            if rows:
+                                return rows
+                    except Exception:
+                        pass
+
+            # Fallback or Full mode: period=max
             with _Silence():
                 try:
                     df = yf.Ticker(ticker).history(period="max", auto_adjust=True, actions=False)
                     if df is not None and not df.empty:
                         rows = _df_to_rows(df)
                         rows = [r for r in rows if r[0] >= eff_start]
-                        if rows:
-                            return rows
-                except Exception:
-                    pass
-
-            # Attempt 2: explicit start date
-            with _Silence():
-                try:
-                    df = yf.Ticker(ticker).history(start=eff_start, end=end_str,
-                                                    auto_adjust=True, actions=False)
-                    if df is not None and not df.empty:
-                        rows = _df_to_rows(df)
                         if rows:
                             return rows
                 except Exception:
@@ -455,10 +489,42 @@ def write_to_db(sym_rows: dict) -> int:
 
     now_str  = datetime.now().isoformat()
     all_rows = []
-    for sym, rows in sym_rows.items():
-        for r in rows:
-            dt, o, h, lo, cl, vol, chg = r
-            all_rows.append((sym, dt, o, h, lo, cl, vol, chg, now_str))
+
+    # Pandera Batch Data Validation
+    try:
+        from core.validation.pandera_schemas import validate_daily_prices
+        import pandas as pd
+        flat_records = []
+        for sym, rows in sym_rows.items():
+            for r in rows:
+                dt, o, h, lo, cl, vol, chg = r
+                flat_records.append({
+                    'symbol': sym,
+                    'trade_date': str(dt)[:10],
+                    'open': float(o) if o is not None else 0.0,
+                    'high': float(h) if h is not None else 0.0,
+                    'low': float(lo) if lo is not None else 0.0,
+                    'close': float(cl) if cl is not None else 0.0,
+                    'volume': int(vol) if vol is not None else 0,
+                    'change_pct': float(chg) if chg is not None else 0.0
+                })
+        if flat_records:
+            df_in = pd.DataFrame(flat_records)
+            df_val, dropped = validate_daily_prices(df_in, drop_invalid=True)
+            if dropped > 0:
+                _log(f'    [Pandera] Filtered {dropped} invalid/weekend bars before DB commit.')
+            for _, row in df_val.iterrows():
+                all_rows.append((
+                    row['symbol'], str(row['trade_date']),
+                    row['open'], row['high'], row['low'], row['close'],
+                    row['volume'], row['change_pct'], now_str
+                ))
+    except Exception as exc:
+        _log(f'    [Pandera Fallback] Error in validation: {exc}')
+        for sym, rows in sym_rows.items():
+            for r in rows:
+                dt, o, h, lo, cl, vol, chg = r
+                all_rows.append((sym, dt, o, h, lo, cl, vol, chg, now_str))
 
     conn = open_db()
     sql  = """
@@ -467,10 +533,21 @@ def write_to_db(sym_rows: dict) -> int:
         VALUES (?,?,?,?,?,?,?,?,?)
     """
     total = 0
+    max_retries = 5
     for i in range(0, len(all_rows), WRITE_CHUNK):
-        conn.executemany(sql, all_rows[i:i+WRITE_CHUNK])
-        conn.commit()
-        total += len(all_rows[i:i+WRITE_CHUNK])
+        chunk = all_rows[i:i+WRITE_CHUNK]
+        for attempt in range(max_retries):
+            try:
+                conn.executemany(sql, chunk)
+                conn.commit()
+                total += len(chunk)
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e).lower() and attempt < max_retries - 1:
+                    sleep_time = (0.5 * (2 ** attempt)) + random.uniform(0.1, 0.4)
+                    time.sleep(sleep_time)
+                else:
+                    raise e
 
     conn.close()
     return total
@@ -913,69 +990,78 @@ def refine_dynamic_atl_ath_in_db():
     c = conn.cursor()
     now = datetime.now().isoformat()
     
-    # Get all active instruments
+    # Get all active dynamic instruments (skip manually researched static anchors)
     from data.instruments import ALL_INSTRUMENTS
     
+    dynamic_syms = [
+        sym for sym, inst in ALL_INSTRUMENTS.items()
+        if getattr(inst, 'atl_date', None) is None
+    ]
+    if not dynamic_syms:
+        conn.close()
+        return
+
+    placeholders = ",".join("?" for _ in dynamic_syms)
+
+    # 1. Fetch ATL extremes & earliest dates in ONE consolidated CTE query
+    atl_query = f"""
+        WITH ranked_lows AS (
+            SELECT symbol, low, trade_date,
+                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY low ASC, trade_date ASC) as rn
+            FROM daily_prices
+            WHERE symbol IN ({placeholders}) AND low IS NOT NULL AND low > 0
+        )
+        SELECT symbol, low, trade_date FROM ranked_lows WHERE rn = 1
+    """
+    atl_rows = c.execute(atl_query, dynamic_syms).fetchall()
+
+    # 2. Fetch ATH extremes & earliest dates in ONE consolidated CTE query
+    ath_query = f"""
+        WITH ranked_highs AS (
+            SELECT symbol, high, trade_date,
+                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY high DESC, trade_date ASC) as rn
+            FROM daily_prices
+            WHERE symbol IN ({placeholders}) AND high IS NOT NULL AND high > 0
+        )
+        SELECT symbol, high, trade_date FROM ranked_highs WHERE rn = 1
+    """
+    ath_rows = c.execute(ath_query, dynamic_syms).fetchall()
+
+    pivot_batch = []
     refined_count = 0
-    for sym, inst in ALL_INSTRUMENTS.items():
-        # Only refine if it doesn't have manually researched static values
-        is_dynamic = getattr(inst, 'atl_date', None) is None
-        if not is_dynamic:
-            continue
-            
-        # Find min low and max high from daily_prices
-        row = c.execute("""
-            SELECT MIN(low), MAX(high) FROM daily_prices WHERE symbol=? AND low IS NOT NULL AND high IS NOT NULL
-        """, (sym,)).fetchone()
-        
-        if not row or row[0] is None or row[1] is None:
-            continue
-            
-        db_min_low, db_max_high = row
-        
-        # Retrieve the date of the min low
-        min_date_row = c.execute("""
-            SELECT trade_date FROM daily_prices WHERE symbol=? AND low=? ORDER BY trade_date ASC LIMIT 1
-        """, (sym, db_min_low)).fetchone()
-        min_date = min_date_row[0] if min_date_row else "UNKNOWN"
-        
-        # Retrieve the date of the max high
-        max_date_row = c.execute("""
-            SELECT trade_date FROM daily_prices WHERE symbol=? AND high=? ORDER BY trade_date ASC LIMIT 1
-        """, (sym, db_max_high)).fetchone()
-        max_date = max_date_row[0] if max_date_row else "UNKNOWN"
-        
-        # Seed or update pivot_levels for ATL
-        c.execute("""
-            INSERT INTO pivot_levels (symbol, label, pivot_price, pivot_date, source, description, updated_at)
-            VALUES (?, 'ATL', ?, ?, 'DB_AUTO', ?, ?)
-            ON CONFLICT(symbol, label) DO UPDATE SET
-                pivot_price = excluded.pivot_price,
-                pivot_date = excluded.pivot_date,
-                source = 'DB_AUTO',
-                description = excluded.description,
-                updated_at = excluded.updated_at
-            WHERE source NOT IN ('USER', 'STATIC')
-        """, (sym, db_min_low, min_date, f"Auto-detected All-Time Low {db_min_low:,.2f} on {min_date}", now))
-        
-        # Seed or update pivot_levels for ATH
-        c.execute("""
-            INSERT INTO pivot_levels (symbol, label, pivot_price, pivot_date, source, description, updated_at)
-            VALUES (?, 'ATH', ?, ?, 'DB_AUTO', ?, ?)
-            ON CONFLICT(symbol, label) DO UPDATE SET
-                pivot_price = excluded.pivot_price,
-                pivot_date = excluded.pivot_date,
-                source = 'DB_AUTO',
-                description = excluded.description,
-                updated_at = excluded.updated_at
-            WHERE source NOT IN ('USER', 'STATIC')
-        """, (sym, db_max_high, max_date, f"Auto-detected All-Time High {db_max_high:,.2f} on {max_date}", now))
-        
-        # Update properties on the live instrument object as well
-        inst.all_time_low = float(db_min_low)
-        inst.all_time_high = float(db_max_high)
+
+    for sym, db_min_low, min_date in atl_rows:
+        inst = ALL_INSTRUMENTS.get(sym)
+        if inst:
+            inst.all_time_low = float(db_min_low)
+        pivot_batch.append((
+            sym, 'ATL', float(db_min_low), str(min_date), 'DB_AUTO',
+            f"Auto-detected All-Time Low {db_min_low:,.2f} on {min_date}", now
+        ))
+
+    for sym, db_max_high, max_date in ath_rows:
+        inst = ALL_INSTRUMENTS.get(sym)
+        if inst:
+            inst.all_time_high = float(db_max_high)
+        pivot_batch.append((
+            sym, 'ATH', float(db_max_high), str(max_date), 'DB_AUTO',
+            f"Auto-detected All-Time High {db_max_high:,.2f} on {max_date}", now
+        ))
         refined_count += 1
-        
+
+    if pivot_batch:
+        c.executemany("""
+            INSERT INTO pivot_levels (symbol, label, pivot_price, pivot_date, source, description, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, label) DO UPDATE SET
+                pivot_price = excluded.pivot_price,
+                pivot_date = excluded.pivot_date,
+                source = 'DB_AUTO',
+                description = excluded.description,
+                updated_at = excluded.updated_at
+            WHERE source NOT IN ('USER', 'STATIC')
+        """, pivot_batch)
+
     conn.commit()
     conn.close()
     _log(f"  ✓ Refined and seeded {refined_count} dynamic instruments with true extremes from DB.")

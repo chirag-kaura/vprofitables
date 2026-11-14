@@ -55,10 +55,9 @@ HTML = r"""
           <select id="bt-type" onchange="onBtTypeChange()"
             style="background:var(--p2);border:1px solid var(--cyan);color:var(--gold);
             padding:7px 12px;font-family:Share Tech Mono,monospace;font-size:0.8rem;outline:none;min-width:220px;">
-            <option value="intraday">🏎️ Intraday (Same Day)</option>
-            <option value="swing">⚡ Swing Trade (2–5 days)</option>
-            <option value="short">📈 Short Term (15–45 days)</option>
-            <option value="long">🏛 Long Term (3–18 months)</option>
+            <option value="swing">⚡ Swing Trade (5–15 days)</option>
+            <option value="short">📈 Positional Wave (3–8 weeks)</option>
+            <option value="long">🏛 Strategic Multi-Cycle (6–18 months)</option>
           </select>
           <div id="bt-type-desc" style="font-family:Share Tech Mono,monospace;font-size:0.58rem;color:var(--dim);max-width:220px;line-height:1.4;"></div>
         </div>
@@ -174,10 +173,9 @@ HTML = r"""
           <select id="fs-type"
             style="background:var(--p2);border:1px solid var(--gold);color:var(--gold);
             padding:7px 12px;font-family:Share Tech Mono,monospace;font-size:0.8rem;outline:none;min-width:220px;">
-            <option value="intraday">🏎️ Intraday (Same Day)</option>
-            <option value="swing">⚡ Swing Trade (2–5 days)</option>
-            <option value="short">📈 Short Term (15–45 days)</option>
-            <option value="long">🏛 Long Term (3–18 months)</option>
+            <option value="swing">⚡ Swing Trade (5–15 days)</option>
+            <option value="short">📈 Positional Wave (3–8 weeks)</option>
+            <option value="long">🏛 Strategic Multi-Cycle (6–18 months)</option>
           </select>
         </div>
         <div style="display:flex;flex-direction:column;gap:4px;">
@@ -187,7 +185,6 @@ HTML = r"""
             padding:7px 12px;font-family:Share Tech Mono,monospace;font-size:0.8rem;outline:none;min-width:230px;">
             <option value="all">🌐 ALL (Reversals + Continuations)</option>
             <option value="pullback" selected>⚡ Institutional 20-EMA Pullbacks</option>
-            <option value="vwap">🏎️ Intraday VWAP Absorption Pullback</option>
             <option value="reversal">🎯 Cyclical Inflection Reversals</option>
           </select>
         </div>
@@ -354,7 +351,9 @@ async function runBacktest() {
     const params = { type, start_date: start, end_date: end };
     if (sym) params.symbol = sym;
 
-    const resp = await fetch(`/api/backtest_export?type=${type}&start_date=${start}&end_date=${end}${sym?'&symbol='+sym:''}`);
+    const riskVal = document.getElementById('bt-risk')?.value || 'balanced';
+    const capVal = document.getElementById('bt-capital')?.value || 100000;
+    const resp = await fetch("/api/backtest_export?type=" + type + "&risk=" + riskVal + "&capital=" + capVal + "&start_date=" + start + "&end_date=" + end + (sym ? ("&symbol=" + sym) : ""));
     document.getElementById('bt-loading').style.display = 'none';
 
     if (!resp.ok) {
@@ -465,6 +464,13 @@ function _renderSignalCard(s, notify, sendNow) {
     ? `<span class="badge" style="background:rgba(255,165,0,0.15);border:1px solid orange;color:orange;font-size:0.6rem;letter-spacing:1px;">⚡ CONTINUATION (Pullback)${s.ai_continuation_prob ? ' · AI Edge: ' + Math.round(s.ai_continuation_prob * 100) + '%' : ''}</span>`
     : `<span class="badge bc" style="font-size:0.6rem;letter-spacing:1px;">🎯 REVERSAL (Inflection)${s.ai_reversal_prob ? ' · AI Edge: ' + Math.round(s.ai_reversal_prob * 100) + '%' : ''}</span>`;
 
+  const pscores = s.pillar_scores || (s.pillar_scorecard ? s.pillar_scorecard.pillar_scores : null);
+  const pcomp = s.pillar_score != null ? s.pillar_score : (s.pillar_scorecard ? s.pillar_scorecard.composite_score : null);
+  const pkilled = s.is_killed != null ? s.is_killed : (s.pillar_scorecard ? s.pillar_scorecard.is_killed : false);
+  const pillarBadge = pscores
+    ? `<span class="badge" style="background:rgba(0,0,0,0.4);border:1px solid ${pkilled ? 'var(--red)' : 'var(--green)'};color:${pkilled ? 'var(--red)' : 'var(--green)'};font-size:0.6rem;letter-spacing:1px;">🛡️ 4-Pillars: ${(pcomp >= 0 ? '+' : '') + Number(pcomp || 0).toFixed(1)} [P1:${(pscores.p1_structure>=0?'+':'')+Number(pscores.p1_structure||0).toFixed(1)} P2:${(pscores.p2_derivatives>=0?'+':'')+Number(pscores.p2_derivatives||0).toFixed(1)} P3:${(pscores.p3_smart_money>=0?'+':'')+Number(pscores.p3_smart_money||0).toFixed(1)} P4:${(pscores.p4_macro_sentiment>=0?'+':'')+Number(pscores.p4_macro_sentiment||0).toFixed(1)}]${pkilled ? ' ⚠ KILLED' : ''}</span>`
+    : '';
+
   const zoneLow = s.entry_zone_low || (s.entry * 0.997);
   const zoneHigh = s.entry_zone_high || (s.entry * 1.003);
   const defaultQty = s.recommended_qty || Math.max(1, Math.floor(1000 / Math.max(0.1, Math.abs(s.entry - s.stop_loss))));
@@ -524,6 +530,7 @@ function _renderSignalCard(s, notify, sendNow) {
           <span style="font-family:Orbitron,sans-serif;font-size:0.95rem;color:var(--gold);font-weight:700;">📡 ${s.symbol} — ${s.name||''}</span>
           ${stratBadge}
           ${hzBadge}
+          ${pillarBadge}
         </div>
         <div style="font-family:Share Tech Mono,monospace;font-size:0.58rem;color:var(--dim);letter-spacing:1px;margin-top:3px;">
           SECTOR: ${(s.sector||'').toUpperCase()} · ASTRO RULER: ${s.ruling_planet||'—'} · DATE: ${s.buy_date||'—'}

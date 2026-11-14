@@ -53,3 +53,5 @@ httpx>=0.25.0             # Async HTTP client for bulk news fetching
 duckdb>=0.10.0
 PyWavelets>=1.4.1
 
+
+kafka-python-ng>=2.2.0

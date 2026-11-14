@@ -87,7 +87,22 @@ def generate_plan(inv_type: str = "swing", risk_pref: str = "balanced", ratio_as
     max_risk_pct = risk_settings["max_risk_pct"]
     max_pos_pct = risk_settings["max_position_pct"]
 
+    from core.pillar_engine import score_pillars
+    p_conn = _db()
+
     for cand in candidates:
+        # 4-Pillar Stage Gate validation
+        sym = cand["symbol"]
+        try:
+            p_score = score_pillars(sym, conn=p_conn)
+            if p_score.get("is_killed"):
+                continue  # Block killed stocks from entering portfolio plan
+            cand["pillar_score"] = round(p_score.get("composite_score", 0.0), 2)
+            cand["pillar_scores"] = p_score.get("pillar_scores", {})
+        except Exception:
+            cand["pillar_score"] = 0.0
+            cand["pillar_scores"] = {"p1_structure":0,"p2_derivatives":0,"p3_smart_money":0,"p4_macro_sentiment":0}
+
         # Check if candidate passes risk gates
         is_ok, reason = validate_candidate(cand, simulated_alloc, risk_settings)
         if not is_ok:
@@ -125,7 +140,9 @@ def generate_plan(inv_type: str = "swing", risk_pref: str = "balanced", ratio_as
             "target1": float(cand["target1"]),
             "target2": float(cand["target2"]),
             "expected_risk_val": expected_risk_val,
-            "astro_quant_score": float(cand["astro_quant_score"])
+            "astro_quant_score": float(cand["astro_quant_score"]),
+            "pillar_score": cand.get("pillar_score", 0.0),
+            "pillar_scores": cand.get("pillar_scores", {})
         })
 
         # Update simulated allocation state for next iteration
@@ -145,6 +162,10 @@ def generate_plan(inv_type: str = "swing", risk_pref: str = "balanced", ratio_as
                 "pct": round((candidate_size / capital) * 100.0, 2)
             })
 
+    try:
+        p_conn.close()
+    except Exception:
+        pass
     # Return structured plan
     return {
         "ok": True,

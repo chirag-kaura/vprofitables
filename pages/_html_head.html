@@ -6,6 +6,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Vprofitables — NSE/BSE</title>
+<script src="/static/js/plotly.min.js"></script>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&family=Orbitron:wght@700&display=swap');
@@ -1116,8 +1117,9 @@ body.sidebar-open .main{overflow:hidden;touch-action:none;}
         </div>
       </div>
       <div class="vprof-chat-header-right">
-        <!-- 3-Model Dropdown Switcher (7B / Gemma Latest / Finance 13B) -->
-        <select id="vprof-chat-model-select" class="vprof-chat-model-dropdown" onchange="onModelSelectChange(this.value)" title="Switch AI Edge Model">
+        <!-- Multi-Model Dropdown Switcher including Groq 120B Flagship -->
+        <select id="vprof-chat-model-select" class="vprof-chat-model-dropdown" onchange="onModelSelectChange(this.value)" title="Switch AI Model">
+          <option value="openai/gpt-oss-120b" selected>🚀 Groq 120B (LangGraph + RAGAS)</option>
           <option value="qwen2.5:7b">⚡ Qwen 2.5 7B</option>
           <option value="gemma4:latest">💎 Gemma Latest</option>
           <option value="finance-13b">🏦 Finance 13B</option>
@@ -1145,9 +1147,9 @@ body.sidebar-open .main{overflow:hidden;touch-action:none;}
         </div>
         <div class="vprof-msg-bubble">
           <h3 style="color:#f59e0b;display:flex;align-items:center;gap:6px;">
-            <span>V</span> <span style="font-size:0.75rem;color:#94a3b8;font-weight:400;">Institutional Copilot</span>
+            <span>V</span>
           </h3>
-          <p>Hello! I am <strong>V</strong>, your quantitative edge copilot for <strong>500+ NSE Equities</strong>. Instant technical screeners, derivatives microstructure, Gann geometry, Wyckoff phases, and verified audited financials.</p>
+          <p>Hello! I am <strong>V</strong>, your quantitative assistant for <strong>500+ NSE Equities</strong>. Instant technical screeners, derivatives microstructure, Gann geometry, Wyckoff phases, and verified audited financials.</p>
           <p style="color:#00d4ff; font-size:0.72rem; margin-top:4px;">
             🔒 <em>100% Grounded in local verified data. Switch between <strong>Qwen 2.5 7B</strong>, <strong>Gemma Latest</strong>, and <strong>Finance 13B</strong> anytime using the dropdown above.</em>
           </p>

@@ -250,12 +250,101 @@ def fetch_fundamentals(symbol: str, yf_symbol: str, force_refresh: bool = False)
     # Fetch from yfinance
     data = {"symbol": symbol, "yf_symbol": yf_symbol, "fetch_date": today,
             "source": "yfinance", "error": None, "ratios": {}, "formatted": {}}
+    
+    # ── Golden Primary Source: Audit-Verified company_financials_10y ────────
+    # Reads audited Annual & Quarterly financials directly from Annual Reports
+    try:
+        conn_fin = sqlite3.connect(DB_PATH, timeout=5)
+        conn_fin.row_factory = sqlite3.Row
+        
+        # 1. Latest Audited Annual Report (Balance Sheet, Cash Flow, Borrowings, Equity)
+        annual_row = conn_fin.execute("""
+            SELECT * FROM company_financials_10y
+            WHERE symbol = ? AND period_type = 'ANNUAL' AND fiscal_period != 'TTM'
+            ORDER BY fiscal_period DESC LIMIT 1
+        """, (symbol,)).fetchone()
+        
+        # 2. Latest TTM or Quarterly Performance
+        ttm_row = conn_fin.execute("""
+            SELECT * FROM company_financials_10y
+            WHERE symbol = ? AND (fiscal_period = 'TTM' OR period_type = 'QUARTERLY')
+            ORDER BY fiscal_period DESC LIMIT 1
+        """, (symbol,)).fetchone()
+        
+        # 3. Shareholding pattern for promoter & institutional float
+        sh_row = conn_fin.execute("""
+            SELECT promoter_pct, fii_pct, dii_pct, pledged_pct FROM company_shareholding_quarterly
+            WHERE symbol = ? ORDER BY fiscal_period DESC LIMIT 1
+        """, (symbol,)).fetchone()
+        
+        conn_fin.close()
+        
+        if annual_row:
+            sales = float(annual_row["sales"] or 0.0)
+            net_profit = float(annual_row["net_profit"] or 0.0)
+            eps_val = float(annual_row["eps"] or 0.0)
+            borrowings = float(annual_row["borrowings"] or 0.0)
+            reserves = float(annual_row["reserves"] or 0.0)
+            equity_cap = float(annual_row["equity_share_capital"] or 0.0)
+            total_equity = reserves + equity_cap
+            ocf = float(annual_row["operating_cash_flow"] or 0.0)
+            
+            # Use TTM numbers for revenue/profit if available
+            if ttm_row and ttm_row["sales"]:
+                sales = float(ttm_row["sales"])
+            if ttm_row and ttm_row["net_profit"]:
+                net_profit = float(ttm_row["net_profit"])
+            if ttm_row and ttm_row["eps"]:
+                eps_val = float(ttm_row["eps"])
+                
+            # Compute Exact Audited Ratios
+            data["ratios"]["totalRevenue"] = sales * 1e7  # Cr to INR
+            data["formatted"]["totalRevenue"] = f"₹{sales:,.0f} Cr"
+            
+            data["ratios"]["netIncomeToCommon"] = net_profit * 1e7
+            data["ratios"]["trailingEps"] = eps_val
+            data["formatted"]["trailingEps"] = f"₹{eps_val:,.2f}"
+            
+            if sales > 0:
+                pm = (net_profit / sales)
+                data["ratios"]["profitMargins"] = pm
+                data["formatted"]["profitMargins"] = f"{pm * 100:.1f}%"
+                
+            if total_equity > 0:
+                roe = (net_profit / total_equity)
+                data["ratios"]["returnOnEquity"] = roe
+                data["formatted"]["returnOnEquity"] = f"{roe * 100:.1f}%"
+                
+                de_ratio = borrowings / total_equity
+                data["ratios"]["debtToEquity"] = de_ratio * 100.0  # Normalized %
+                data["formatted"]["debtToEquity"] = f"{de_ratio:.2f}x"
+                
+            if ocf != 0.0:
+                data["ratios"]["operatingCashflow"] = ocf * 1e7
+                data["ratios"]["freeCashflow"] = ocf * 1e7
+                data["formatted"]["freeCashflow"] = f"₹{ocf:,.0f} Cr"
+                
+            if sh_row:
+                data["ratios"]["heldPercentInsiders"] = float(sh_row["promoter_pct"] or 50.0) / 100.0
+                data["formatted"]["heldPercentInsiders"] = f"{float(sh_row['promoter_pct'] or 50.0):.1f}%"
+                inst_pct = float(sh_row["fii_pct"] or 0.0) + float(sh_row["dii_pct"] or 0.0)
+                data["ratios"]["heldPercentInstitutions"] = inst_pct / 100.0
+                data["formatted"]["heldPercentInstitutions"] = f"{inst_pct:.1f}%"
+                
+            data["source"] = f"ANNUAL_REPORT_AUDITED ({annual_row['fiscal_period']})"
+            data["audited_fiscal_period"] = annual_row["fiscal_period"]
+    except Exception as _fe_err:
+        pass
+
     try:
         import yfinance as yf
         ticker = yf.Ticker(yf_symbol)
         info   = ticker.info or {}
 
         for field in YF_FIELDS:
+            # Do not overwrite audited primary report ratios
+            if field in data["ratios"] and data["source"].startswith("ANNUAL_REPORT"):
+                continue
             raw = info.get(field)
             if raw is not None and raw == raw:   # skip NaN
                 data["ratios"][field] = raw

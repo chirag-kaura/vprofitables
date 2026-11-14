@@ -825,7 +825,20 @@ def get_scheduler_log(n: int = 10) -> list:
              "duration_s": r[4], "notes": r[5]} for r in rows]
 
 
+from core.logger import get_logger
+_sched_logger = get_logger("scheduler")
+
 def log_run(run_type: str, ok: int, err: int, duration_s: float, notes: str = ""):
+    _sched_logger.info(
+        f"Scheduler job finished: type={run_type} ok={ok} err={err} duration={duration_s:.2f}s",
+        extra={
+            "component": "scheduler",
+            "job_type": run_type,
+            "ok_count": ok,
+            "err_count": err,
+            "latency_ms": round(duration_s * 1000, 1)
+        }
+    )
     conn = _get_db()
     c = conn.cursor()
     c.execute("""
@@ -887,18 +900,18 @@ def run_eod_update(verbose: bool = True):
         if verbose:
             print(f"  [SCHED] Planetary cache failed: {e}")
 
-    # 3. Quant analysis for priority instruments
+    # 3. Parallel Quant analysis for priority instruments (System Design: Multi-Worker Pool)
     PRIORITY = [
         "NIFTY50", "BANKNIFTY", "SENSEX", "NIFTYIT", "NIFTYPHARMA",
         "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK",
         "GOLD", "SILVER", "CRUDEOIL", "TATAMOTORS", "MARUTI",
     ]
-    for sym in PRIORITY:
+
+    def _worker_quant(sym):
         inst = ALL_INSTRUMENTS.get(sym)
         if not inst:
-            continue
+            return False, sym, "Instrument not found"
         try:
-            # Use cached close price if available
             price_row = prices.get(sym)
             current_price = price_row["close"] if price_row else (inst.all_time_high * 0.85)
             result = full_quant_analysis(
@@ -909,35 +922,48 @@ def run_eod_update(verbose: bool = True):
                 ath=inst.all_time_high,
                 trend_up=True,
             )
-            # Trim chart data to save space
-            result["chart"]["closes"] = result["chart"]["closes"][-120:]
-            result["chart"]["dates"]  = result["chart"]["dates"][-120:]
-            result["chart"]["highs"]  = result["chart"]["highs"][-120:]
-            result["chart"]["lows"]   = result["chart"]["lows"][-120:]
-            result["chart"]["volumes"] = result["chart"]["volumes"][-120:]
-            result["chart"]["sma20"]  = result["chart"]["sma20"][-120:]
-            result["chart"]["sma50"]  = result["chart"]["sma50"][-120:]
-            result["chart"]["sma200"] = result["chart"]["sma200"][-120:]
+            for k in ("closes", "dates", "highs", "lows", "volumes", "sma20", "sma50", "sma200"):
+                if k in result.get("chart", {}):
+                    result["chart"][k] = result["chart"][k][-120:]
             cache_quant(sym, result, today)
-            ok += 1
+            return True, sym, None
         except Exception as e:
-            err += 1
-            if verbose:
-                print(f"  [SCHED] Quant failed for {sym}: {e}")
+            return False, sym, str(e)
 
-    # 4. Incremental history top-up + ZigZag pivot refresh for updated symbols
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    max_workers = min(6, os.cpu_count() or 4)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_worker_quant, s) for s in PRIORITY]
+        for f in as_completed(futures):
+            success, sym, err_msg = f.result()
+            if success:
+                ok += 1
+            else:
+                err += 1
+                if verbose:
+                    print(f"  [SCHED] Quant failed for {sym}: {err_msg}")
+
+    # 4. Parallel Incremental history top-up + ZigZag pivot refresh (Multi-Worker Pool)
     try:
         from download_history import incremental_update_symbol
         updated_syms = list(prices.keys())[:30]  # cap at 30 to keep update fast
-        for sym in updated_syms:
+
+        def _worker_history(sym):
             inst = ALL_INSTRUMENTS.get(sym)
             if inst and inst.yfinance_symbol:
                 try:
                     incremental_update_symbol(sym, inst.yfinance_symbol, inst.inception_date)
+                    return True
                 except Exception:
                     pass
+            return False
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            list(executor.map(_worker_history, updated_syms))
+
         if verbose:
-            print(f"  [SCHED] Incremental history + pivots refreshed for {len(updated_syms)} symbols")
+            print(f"  [SCHED] Parallel incremental history + pivots refreshed for {len(updated_syms)} symbols ({max_workers} workers)")
     except ImportError:
         pass  # download_history not available
     from core.data_versions import bump_data_version

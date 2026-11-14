@@ -72,7 +72,6 @@ def download_symbol_intraday(
         return 0
 
     # ── Incremental Lookback Optimization ───────────────────────────────────
-    # If symbol already has recent bars, avoid requesting 60 full days.
     effective_period = period
     if not force:
         if max_time is None:
@@ -88,11 +87,21 @@ def download_symbol_intraday(
                 today_dt = datetime.now().date()
                 days_behind = (today_dt - last_dt).days
 
-                # If current session is already captured, skip download entirely
-                now_str = datetime.now().strftime("%H:%M:%S")
-                market_closed = now_str >= "15:30:00"
-                if days_behind == 0 and (max_time[11:16] >= "15:25" or not market_closed):
-                    return 0
+                # Proper Market-Hours Awareness:
+                # Only skip if today's final closing bar (>= 15:25) is already stored,
+                # or if during live market hours the last candle is within the current 5-minute window.
+                now = datetime.now()
+                now_time_str = now.strftime("%H:%M:%S")
+                is_after_market = now_time_str >= "15:35:00"
+
+                if days_behind == 0:
+                    last_bar_time = max_time[11:16]
+                    if is_after_market and last_bar_time >= "15:25":
+                        # Today's post-market final closing bar is already present
+                        return 0
+                    elif not is_after_market and last_bar_time >= now.strftime("%H:%M"):
+                        # Already caught up to the current minute
+                        return 0
 
                 if days_behind <= 4:
                     effective_period = "5d"
@@ -162,9 +171,10 @@ def download_symbol_intraday(
         df_rec["vwap"] = np.where(df_rec["cum_v"] > 0, df_rec["cum_pv"] / df_rec["cum_v"], df_rec["close"])
         df_rec["vwap"] = df_rec["vwap"].round(2)
 
-        # In incremental mode, filter out candles that are already present in DB
+        # In incremental mode, filter out candles prior to the latest candle time.
+        # Note: Using >= ensures that the latest partial candle receives any final post-market volume/price adjustments.
         if max_time and not force:
-            df_rec = df_rec[df_rec["candle_time"] > max_time]
+            df_rec = df_rec[df_rec["candle_time"] >= max_time]
             if df_rec.empty:
                 return 0
 

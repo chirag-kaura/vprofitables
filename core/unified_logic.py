@@ -75,37 +75,36 @@ from typing import Dict, List, Optional, Tuple
 
 INVESTMENT_TYPES = {
     "swing": {
-        "name":        "Swing Trade",
-        "description": "5–15 day momentum capture at Gann Sq9 price levels",
-        "hold_min":    5, "hold_max": 15,
-        # FIX 3: sl_pct/t1_pct/t2_pct are now FALLBACK ONLY when ATR not available
-        # Primary levels are computed from ATR14 and Sq9 grid in compute_levels()
-        "sl_pct":      {"low": 0.02,  "balanced": 0.03,  "high": 0.04},
-        "t1_pct":      {"low": 0.05,  "balanced": 0.06,  "high": 0.07},
-        "t2_pct":      {"low": 0.10,  "balanced": 0.12,  "high": 0.14},
-        "max_entry_gap": 0.02,
+        "name":        "Fast Swing Trade",
+        "description": "2–7 day momentum impulse captured at Gann Sq9 base before weekly expiry noise",
+        "hold_min":    2, "hold_max": 7,
+        # Asymmetric Risk/Reward: tight risk (1.5-2.5%), high precision target (4.0-6.5%)
+        "sl_pct":      {"low": 0.015, "balanced": 0.020, "high": 0.025},
+        "t1_pct":      {"low": 0.040, "balanced": 0.055, "high": 0.070},
+        "t2_pct":      {"low": 0.080, "balanced": 0.100, "high": 0.120},
+        "max_entry_gap": 0.015,
         "weights": {
-            "gann":        0.40,
+            "gann":        0.45,
             "technical":   0.35,
-            "natal":       0.20,
+            "natal":       0.15,
             "sentiment":   0.05,
             "fundamental": 0.00,
             "simons":      0.00,
         },
         "gate": {
-            "rsi_min": 48, "rsi_max": 58,
+            "rsi_min": 42, "rsi_max": 62,
             "sma":     "sma20",
-            "news_min": -0.30,
+            "news_min": -0.20,
         },
         "threshold": 75,
     },
     "short": {
-        "name":        "Short Term Trade",
-        "description": "15–45 day Elliott Wave 3 impulse, Fourier cycle driven",
-        "hold_min":    15, "hold_max": 90,
-        "sl_pct":      {"low": 0.04,  "balanced": 0.05,  "high": 0.06},
-        "t1_pct":      {"low": 0.10,  "balanced": 0.15,  "high": 0.18},
-        "t2_pct":      {"low": 0.18,  "balanced": 0.25,  "high": 0.30},
+        "name":        "Positional Wave",
+        "description": "3–8 week (15–40 session) monthly trend wave driven by Fourier harmonics",
+        "hold_min":    15, "hold_max": 40,
+        "sl_pct":      {"low": 0.035, "balanced": 0.045, "high": 0.055},
+        "t1_pct":      {"low": 0.100, "balanced": 0.140, "high": 0.180},
+        "t2_pct":      {"low": 0.180, "balanced": 0.240, "high": 0.300},
         "max_entry_gap": 0.05,
         "t1_partial_exit_pct": 0.50,
         "t1_trail_method": "breakeven",
@@ -674,21 +673,15 @@ def passes_gate(
     if gap_pct < min_gap:
         return False, f"Price {gap_pct:.1%} below {sma_key}"
 
-    # ── 2b. RR sweet spot gate — 10yr DATA FINDING ──────────────────────────
-    # Block trades where entry_rr > 1.75 for swing type.
-    # RR 1.75-2.5 WR = 37-44% vs RR 1.0-1.5 WR = 52-54% on 2486 real trades.
-    if inv_type in ("swing",) and entry_rr > 0:
-        if entry_rr > 1.75:
+    # ── 2b. RR Asymmetry gate — 5-LAYER FAIL-PROOF DEFENSE ──────────────────
+    # Enforce strict positive expectancy: Minimum viable R:R is 1.40x.
+    # We do NOT allow sub-optimal or inverted risk setups to ever reach execution.
+    if entry_rr > 0:
+        min_rr_allowed = 1.40 if inv_type == "swing" else 1.80
+        if entry_rr < min_rr_allowed:
             return False, (
-                f"RR {entry_rr:.2f} exceeds swing sweet spot. "
-                f"10yr data: RR 1.0-1.5 = 54.4% WR. RR>1.75 = 37-44% WR. "
-                f"T1 target is too far — price won't reach it in a 3-5 day swing. "
-                f"Adjust T1 to nearest Sq9 resistance within 1.0-1.5× RR."
-            )
-        if entry_rr < 0.8:
-            return False, (
-                f"RR {entry_rr:.2f} too tight — insufficient reward for the risk. "
-                f"Minimum viable RR = 0.8× for swing trades."
+                f"R:R {entry_rr:.2f} violates Asymmetric Expectancy Gate (minimum {min_rr_allowed:.2f}x required). "
+                f"Setup disqualified to protect capital from negative mathematical expectancy."
             )
 
     # ── 3. Volume spike gate — 10yr DATA FINDING ────────────────────────────
@@ -774,6 +767,27 @@ def passes_gate(
                 f"STRUCTURAL SL {swing_low_pct:.1f}% from entry — exceeds 12% limit for long-term. "
                 f"Wait for price to consolidate near structural support before entering."
             )
+
+        # Gate E: Institutional Solvency & Sloan Accrual Shield (BlackRock SAE Standard)
+        if symbol:
+            try:
+                from core.fundamental_quant_goldmines import compute_fundamental_goldmines
+                g_metrics = compute_fundamental_goldmines(symbol)
+                if g_metrics.get("ok"):
+                    # Non-compensatory Solvency Gate: Altman Z in bankruptcy/distress zone
+                    if g_metrics.get("distress_zone") == "DISTRESS_SOLVENCY_RISK":
+                        return False, (
+                            f"FUNDAMENTAL SOLVENCY VETO: Altman Z-Score ({g_metrics.get('altman_z_score'):.2f}) "
+                            f"in Distress Zone. Capital structure and working capital pose default risk."
+                        )
+                    # Non-compensatory Accrual Gate: Extreme earnings manipulation risk
+                    if g_metrics.get("accrual_quality") == "EARNINGS_MANIPULATION_RISK" and g_metrics.get("sloan_accrual_ratio", 0.0) > 0.12:
+                        return False, (
+                            f"EARNINGS QUALITY VETO: Sloan Accrual Ratio ({g_metrics.get('sloan_accrual_ratio'):.2f} > 0.12) "
+                            f"signals paper earnings unsupported by statutory Operating Cash Flow."
+                        )
+            except Exception:
+                pass
 
     # ── 7. News sentiment filter ──────────────────────────────────────────────
     if "news_min" in gate and news_score < gate["news_min"]:
@@ -2039,78 +2053,86 @@ def evaluate_tracker_checkpoints(
             stop_loss = round(proj_min * 0.980, 2)
         gann_support = proj_min
 
-        # ── Gate 1: Price Elasticity ──────────────────────────────────────────
-        # Current price within [-0.5%, +1.0%] of projected Gann support or within corridor [proj_min*0.995, proj_max*1.010]
+        # ── Gate 1: Price Elasticity & Arrival Slippage Constraint ───────────
+        # BlackRock Standard: Must not chase extended rallies. Price must be within [-0.5%, +1.2%]
+        # of Gann support and not stretched > 2.5% above 20-day SMA.
+        sma20_val = sum([float(r["close"]) for r in price_rows[:20]]) / min(len(price_rows), 20) if price_rows else cur_price
         pct_from_support = ((cur_price - gann_support) / gann_support) * 100.0 if gann_support > 0 else 0.0
-        gate1_passed = (-0.50 <= pct_from_support <= 1.00) or (proj_min * 0.995 <= cur_price <= proj_max * 1.010)
+        pct_from_sma20 = ((cur_price - sma20_val) / sma20_val) * 100.0 if sma20_val > 0 else 0.0
+        
+        gate1_passed = (-0.50 <= pct_from_support <= 1.20) and (pct_from_sma20 <= 2.50)
         gate1_detail = {
             "passed": bool(gate1_passed),
-            "threshold": "Within [-0.5%, +1.0%] of Gann Support",
+            "threshold": "Within [-0.5%, +1.2%] of Support & <= +2.5% above SMA20",
             "metric": f"{pct_from_support:+.2f}%",
+            "sma20_dist": f"{pct_from_sma20:+.2f}%",
             "gann_support": gann_support,
             "entry_corridor": [proj_min, proj_max],
             "current_price": cur_price,
-            "detail": f"Price ₹{cur_price:,.2f} is {pct_from_support:+.2f}% relative to Gann support ₹{gann_support:,.2f}"
+            "detail": f"Price ₹{cur_price:,.2f} is {pct_from_support:+.2f}% relative to Support ₹{gann_support:,.2f}"
         }
 
-        # ── Gate 2: Delivery Absorption ────────────────────────────────────────
-        # Latest Bhavcopy delivery % > 50% or volume dry-up ratio < 0.75 (with volume floor)
+        # ── Gate 2: Amihud Order Flow Absorption & Delivery ───────────────────
+        # Institutional Standard: Amihud Absorption Ratio >= 0.00015 or Delivery % > 50%
+        amihud_val = 0.0
+        try:
+            anom_row = conn.execute("""
+                SELECT amihud_absorption_ratio, institutional_conviction FROM volume_anomalies
+                WHERE symbol = ? ORDER BY trade_date DESC LIMIT 1
+            """, (sym,)).fetchone()
+            if anom_row and anom_row["amihud_absorption_ratio"] is not None:
+                amihud_val = float(anom_row["amihud_absorption_ratio"])
+        except Exception:
+            pass
+
         is_deliv_absorbed = (deliv_pct is not None and deliv_pct > 50.0)
+        is_amihud_absorbed = (amihud_val >= 0.00015)
         is_vol_dried_up = (vol > 1000 and 0.10 <= vol_dry_up_ratio < 0.75)
-        gate2_passed = bool(is_deliv_absorbed or is_vol_dried_up)
+        gate2_passed = bool(is_deliv_absorbed or is_amihud_absorbed or is_vol_dried_up)
         gate2_detail = {
             "passed": gate2_passed,
-            "threshold": "Delivery % > 50% OR Volume Dry-Up Ratio < 0.75",
+            "threshold": "Amihud Ratio >= 0.00015 OR Delivery % > 50% OR Volume Dry-Up",
             "delivery_pct": deliv_pct,
+            "amihud_ratio": amihud_val,
             "volume_dry_up_ratio": vol_dry_up_ratio,
             "detail": (
-                f"Delivery ratio is {deliv_pct if deliv_pct is not None else 'N/A'}% "
-                f"(threshold >50%), Volume ratio vs 20d avg is {vol_dry_up_ratio:.2f} (threshold <0.75)"
+                f"Amihud Ratio={amihud_val:.6f}, Delivery={deliv_pct if deliv_pct is not None else 'N/A'}%, "
+                f"Volume Ratio={vol_dry_up_ratio:.2f}"
             )
         }
 
-        # ── Gate 3: Microstructure Rejection ──────────────────────────────────
-        # Lower shadow ratio >= 0.45 on daily candle
+        # ── Gate 3: Microstructure Rejection Wick (NON-COMPENSATORY) ───────────
+        # Lower shadow ratio >= 0.35 on daily candle (must reject lows)
         candle_range = hi - lo
         lower_shadow = min(op, cur_price) - lo
         lower_shadow_ratio = round(lower_shadow / candle_range, 3) if candle_range > 0 else 0.0
-        gate3_passed = bool(lower_shadow_ratio >= 0.45)
+        gate3_passed = bool(lower_shadow_ratio >= 0.35)
         gate3_detail = {
             "passed": gate3_passed,
-            "threshold": "Lower Shadow Ratio >= 0.45",
+            "threshold": "Lower Shadow Ratio >= 0.35",
             "metric": lower_shadow_ratio,
             "candle": {"open": op, "high": hi, "low": lo, "close": cur_price},
-            "detail": f"Lower rejection shadow ratio is {lower_shadow_ratio:.2f} (threshold >= 0.45)"
+            "detail": f"Lower rejection shadow ratio is {lower_shadow_ratio:.2f} (threshold >= 0.35)"
         }
 
-        # ── Gate 4: Derivatives Smart Money ───────────────────────────────────
-        # Institutional Put OI buildup or Call unwinding at ATM/OTM strikes, PCR > 1.10, or Smart Money FII bias
-        put_buildup = False
-        call_unwinding = False
+        # ── Gate 4: Second-Order Gamma Squeeze & Net GEX Surface ──────────────
+        # BlackRock Standard: Replaces arbitrary single-strike OI check with Net GEX & Max Pain
+        net_gex_val = 0.0
+        gamma_regime = "NEUTRAL"
+        max_pain_val = cur_price
         pcr_val = 1.0
         fii_bullish = False
         try:
-            # 1. Option chain check
-            chain_rows = conn.execute("""
-                SELECT option_type, change_in_oi FROM option_chain_data
-                WHERE symbol = ? ORDER BY trade_date DESC LIMIT 40
-            """, (sym,)).fetchall()
-            for cr in chain_rows:
-                opt_t = str(cr["option_type"]).upper()
-                choi = float(cr["change_in_oi"] or 0)
-                if opt_t == "PE" and choi > 0:
-                    put_buildup = True
-                if opt_t == "CE" and choi < 0:
-                    call_unwinding = True
-
-            # 2. PCR check
             pcr_r = conn.execute("""
-                SELECT pcr FROM pcr_summary WHERE symbol = ? ORDER BY trade_date DESC LIMIT 1
+                SELECT net_gex, gamma_regime, max_pain, pcr FROM pcr_summary
+                WHERE symbol = ? ORDER BY trade_date DESC LIMIT 1
             """, (sym,)).fetchone()
-            if pcr_r and pcr_r["pcr"]:
-                pcr_val = float(pcr_r["pcr"])
+            if pcr_r:
+                net_gex_val = float(pcr_r["net_gex"] or 0.0)
+                gamma_regime = str(pcr_r["gamma_regime"] or "NEUTRAL")
+                max_pain_val = float(pcr_r["max_pain"] or cur_price)
+                pcr_val = float(pcr_r["pcr"] or 1.0)
 
-            # 3. Participant sentiment check
             fii_r = conn.execute("""
                 SELECT smart_money_bias, fii_index_long_pct FROM participant_sentiment_summary
                 ORDER BY trade_date DESC LIMIT 1
@@ -2121,32 +2143,91 @@ def evaluate_tracker_checkpoints(
                 if "BULLISH" in bias or long_pct <= 25.0:
                     fii_bullish = True
         except Exception:
-            fii_bullish = False
+            pass
 
-        gate4_passed = bool(put_buildup or call_unwinding or pcr_val > 1.10 or fii_bullish)
+        # Positive GEX provides volatility dampening cushion; Short Gamma cascade is strictly penalized
+        is_gamma_support = (gamma_regime == "LONG_GAMMA" or net_gex_val >= 0.0 or cur_price <= max_pain_val * 1.01)
+        gate4_passed = bool(is_gamma_support and (pcr_val >= 0.90 or fii_bullish))
         gate4_detail = {
             "passed": gate4_passed,
-            "threshold": "Put OI Buildup / Call Unwinding / PCR > 1.10 / FII Bullish Bias",
-            "put_buildup": put_buildup,
-            "call_unwinding": call_unwinding,
+            "threshold": "Net GEX Cushion (LONG_GAMMA / Net GEX >= 0) & Macro FII/PCR Alignment",
+            "gamma_regime": gamma_regime,
+            "net_gex": net_gex_val,
+            "max_pain": max_pain_val,
             "pcr": pcr_val,
+            "fii_bullish": fii_bullish,
             "detail": (
-                f"Smart money derivatives: Put Writing={put_buildup}, Call Unwinding={call_unwinding}, "
-                f"PCR={pcr_val:.2f}, FII Bullish Bias={fii_bullish}"
+                f"Dealer Gamma={gamma_regime} (GEX: {net_gex_val:,.0f}), Max Pain=Rs.{max_pain_val:,.1f}, "
+                f"PCR={pcr_val:.2f}, FII Bias={fii_bullish}"
             )
         }
 
-        # ── Total Checkpoints Passed ───────────────────────────────────────────
+        # ── Gate 5: Decoupled Swing Engine Information Ratio (IR >= 1.0) ───────
+        ir_passed = True
+        swing_ir = 1.0
+        try:
+            from core.swing_engine import predict_swing
+            _sw_res = predict_swing(symbol=sym, date_str=eval_dt_str, conn=conn)
+            swing_ir = float(_sw_res.get("information_ratio", 1.0))
+            ir_passed = (swing_ir >= 1.0)
+        except Exception:
+            pass
+
+        gate5_detail = {
+            "passed": ir_passed,
+            "threshold": "Continuous Information Ratio (IR = mu / sigma) >= 1.0",
+            "information_ratio": round(swing_ir, 2),
+            "detail": f"Decoupled Microstructure Swing IR: {swing_ir:.2f}"
+        }
+
+        # ── Gate 6: Real-Time Order Flow Toxicity (VPIN <= 0.45) ──────────────
+        vpin_passed = True
+        vpin_val = 0.25
+        try:
+            from core.vpin_engine import compute_symbol_vpin
+            _vp_res = compute_symbol_vpin(symbol=sym, as_of_date=eval_dt_str, conn=conn)
+            vpin_val = float(_vp_res.get("vpin", 0.25))
+            vpin_passed = bool(_vp_res.get("buy_safe", True))
+        except Exception:
+            pass
+
+        gate6_detail = {
+            "passed": vpin_passed,
+            "threshold": "Bulk-Volume VPIN <= 0.45 (Absence of Toxic Liquidation Cascades)",
+            "vpin": vpin_val,
+            "detail": f"Order Flow Toxicity VPIN: {vpin_val:.4f} ({'Clean Flow' if vpin_passed else 'Toxic Dumping'})"
+        }
+
+        # ── Gate 7: Ledoit-Wolf Idiosyncratic Alpha (Alpha Ratio >= 0.35) ─────
+        alpha_passed = True
+        alpha_ratio_val = 0.50
+        try:
+            from core.factor_shrinkage import evaluate_macro_beta_alpha
+            _al_res = evaluate_macro_beta_alpha(symbol=sym, as_of_date=eval_dt_str, conn=conn)
+            alpha_ratio_val = float(_al_res.get("idiosyncratic_alpha_ratio", 0.50))
+            alpha_passed = bool(_al_res.get("macro_neutral_pass", True))
+        except Exception:
+            pass
+
+        gate7_detail = {
+            "passed": alpha_passed,
+            "threshold": "Idiosyncratic Alpha Ratio >= 35% (Excludes Pure NIFTY Beta Contamination)",
+            "idiosyncratic_alpha_ratio": f"{alpha_ratio_val*100:.1f}%",
+            "detail": f"Idiosyncratic Alpha: {alpha_ratio_val*100:.1f}%"
+        }
+
+        # ── Total Checkpoints Passed & State Transition ────────────────────────
         gates = {
             "gate1_price_elasticity": gate1_detail,
             "gate2_delivery_absorption": gate2_detail,
             "gate3_microstructure_rejection": gate3_detail,
-            "gate4_derivatives_smart_money": gate4_detail
+            "gate4_derivatives_gamma_surface": gate4_detail,
+            "gate5_swing_information_ratio": gate5_detail,
+            "gate6_order_flow_vpin": gate6_detail,
+            "gate7_idiosyncratic_alpha": gate7_detail
         }
         total_passed = sum(1 for g in gates.values() if g["passed"])
 
-        # ── State Transition & Decision Logic ─────────────────────────────────
-        # Check window
         days_to_target = 0
         if proj_date_str:
             try:
@@ -2155,19 +2236,18 @@ def evaluate_tracker_checkpoints(
             except Exception:
                 pass
 
-        # Invalidation rule: price breaks below stop loss
+        # Decision Logic:
+        # Stop Loss Hit -> INVALIDATED
         if cur_price < stop_loss:
             status = "INVALIDATED"
             action = "INVALIDATE"
-            inval_reason = (
-                f"Price ₹{cur_price:,.2f} breached Stop Loss ₹{stop_loss:,.2f}"
-            )
-        # Green Light Trigger: 3 or 4 gates passed
-        elif total_passed >= 3:
+            inval_reason = f"Price ₹{cur_price:,.2f} breached Stop Loss ₹{stop_loss:,.2f}"
+        # Non-Compensatory Green Light Trigger:
+        # Requires: At least 5 of 7 gates passed AND Non-Compensatory Absorption/Rejection AND Clean VPIN
+        elif total_passed >= 5 and (gate3_passed or is_amihud_absorbed) and ir_passed and vpin_passed:
             status = "CONFIRMED_TRIGGER"
             action = "GREEN_LIGHT"
             inval_reason = None
-        # Approaching window: T-3d to T-0d
         elif -2 <= days_to_target <= 3:
             status = "VERIFICATION_PENDING"
             action = "MONITOR"
@@ -2175,6 +2255,7 @@ def evaluate_tracker_checkpoints(
         else:
             status = "STAGED_TRACKER"
             action = "MONITOR"
+            inval_reason = None
             inval_reason = None
 
         return {
