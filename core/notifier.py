@@ -651,6 +651,26 @@ def _build_excel_report(signals: list, scan_date: str, inv_type: str) -> bytes:
 
 def send_signal_batch(signals: list, scan_date: str, inv_type: str) -> Dict:
     """
+    Dispatches the V2 Institutional Daily Opportunities Brief (#1) using the clean
+    Apple/Private-Wealth V2 HTML layout (retires legacy V1 dark-terminal Excel dump).
+    """
+    try:
+        from core.v2_email_engine import build_email_1_daily_opportunities_brief, send_v2_email
+        subject, html = build_email_1_daily_opportunities_brief()
+        res = send_v2_email(
+            email_type="1_daily_brief",
+            subject=subject,
+            html_body=html,
+            dedup_key=f"batch_v2:{scan_date}:{inv_type}",
+            force=False,
+        )
+        return {"ok": bool(res.get("ok")), "channels": {"email": res}}
+    except Exception as e:
+        return {"ok": False, "channels": {"email": {"ok": False, "error": str(e)}}}
+
+
+def _legacy_send_signal_batch_unused(signals: list, scan_date: str, inv_type: str) -> Dict:
+    """
     Send ONE combined email with an Excel report attached covering all signals.
     Called after the all-symbols forward scan completes.
     """
@@ -892,61 +912,49 @@ def send_tracker_staged_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches the Tracker Induction Notice alongside the Bespoke Equity Research Dossier.
+    Dispatches the V2 Institutional Setup Staged / Induction Notice with the redesigned
+    2-Page Institutional Research Dossier PDF automatically attached (replaces legacy V1 dark HTML).
     """
     sym = symbol.upper()
-    proj_date = signal_data.get("projected_date", "Upcoming Window")
-    entry_min = signal_data.get("projected_entry_min", signal_data.get("entry", 0.0))
-    entry_max = signal_data.get("projected_entry_max", signal_data.get("entry", 0.0))
-    sl = signal_data.get("stop_loss", 0.0)
-    tp1 = signal_data.get("target1", 0.0)
-    tp2 = signal_data.get("target2", 0.0)
+    proj_date = signal_data.get("projected_date", date.today().isoformat())
+    entry_min = float(signal_data.get("projected_entry_min", signal_data.get("entry", 0.0)) or 0.0)
+    entry_max = float(signal_data.get("projected_entry_max", signal_data.get("entry", 0.0)) or 0.0)
+    sl = float(signal_data.get("stop_loss", 0.0) or 0.0)
+    tp1 = float(signal_data.get("target1", 0.0) or 0.0)
+    tp2 = float(signal_data.get("target2", 0.0) or 0.0)
     rr = signal_data.get("rr_ratio", 2.0)
     conf = signal_data.get("confidence", 75)
 
-    subject = f"📡 [TRACKER INDUCTION] {sym} Staged for Window {proj_date} | Master Dossier Attached"
-
-    # If dossier HTML is supplied, use it or wrap it
-    if dossier_html and len(dossier_html) > 500:
-        html = dossier_html
-    else:
-        html = f"""<!DOCTYPE html>
-<html>
-<body style="margin:0;padding:16px;background:#060F16;font-family:'Courier New',monospace;color:#d0e0f0;">
-  <div style="max-width:800px;margin:0 auto;background:#0D1B2A;border:1px solid #FFCC00;padding:20px;border-radius:4px;">
-    <div style="font-size:20px;color:#FFCC00;font-weight:bold;letter-spacing:2px;">
-      📡 VPROFITABLES TRACKER INDUCTION NOTICE
-    </div>
-    <div style="font-size:12px;color:#70889c;margin-top:4px;">
-      ADVANCE RADAR DETECTION &bull; SYMBOL STAGED INTO TRACKER BUCKET
-    </div>
-    <hr style="border:0;border-top:1px solid #1a3a5a;margin:16px 0;">
-    <div style="font-size:15px;color:#ffffff;line-height:1.6;">
-      <strong>Symbol:</strong> <span style="color:#00D4FF;">{sym}</span><br>
-      <strong>Target Arrival Window:</strong> {proj_date}<br>
-      <strong>Projected Entry Corridor:</strong> ₹{entry_min:,.2f} – ₹{entry_max:,.2f}<br>
-      <strong>Stop Loss:</strong> ₹{sl:,.2f}<br>
-      <strong>Target 1 / Target 2:</strong> ₹{tp1:,.2f} / ₹{tp2:,.2f}<br>
-      <strong>Risk:Reward:</strong> {rr}:1 &nbsp;|&nbsp; <strong>Conviction:</strong> {conf}%
-    </div>
-    <div style="margin-top:16px;padding:12px;background:#060F16;border-left:3px solid #00FF88;font-size:12px;color:#a0b8c8;">
-      This setup is now actively monitored. The 4-Checkpoint Verification Gate will evaluate on window arrival.
-    </div>
-  </div>
-</body>
-</html>"""
-
-    wa_text = (
-        f"📡 TRACKER INDUCTION: {sym}\n"
-        f"📅 Target Window: {proj_date}\n"
-        f"🎯 Entry Corridor: ₹{entry_min:,.2f} – ₹{entry_max:,.2f}\n"
-        f"🛑 Stop Loss: ₹{sl:,.2f}\n"
-        f"🚀 Targets: T1 ₹{tp1:,.2f} | T2 ₹{tp2:,.2f}\n"
-        f"⚖️ R:R Ratio: {rr}:1 (Conviction {conf}%)\n\n"
-        f"Full publication-grade Equity Research Dossier delivered to your registered email."
-    )
-
-    return _dispatch_alert(subject, html, wa_text, force=True) if force else _dispatch_alert(subject, html, wa_text)
+    try:
+        from core.v2_email_engine import send_buy_zone_confirmation_email, build_email_2_execution_trigger, send_v2_email
+        # Try full V2 Unified Brain 2-Page PDF Dossier + V2 Apple/Private-Wealth HTML first
+        res_v2 = send_buy_zone_confirmation_email(symbol=sym, force=force)
+        if res_v2.get("ok"):
+            return res_v2
+        # Clean V2 fallback if symbol is outside V2 dossier universe
+        opp_stub = {
+            "symbol": sym,
+            "name": signal_data.get("name", sym),
+            "horizon_label": str(signal_data.get("inv_type", "SWING")).upper(),
+            "entry": round((entry_min + entry_max) / 2.0, 2) if entry_min and entry_max else entry_min,
+            "stop_loss": sl,
+            "target_1": tp1,
+            "execution_plan": {
+                "entryPrice": round((entry_min + entry_max) / 2.0, 2) if entry_min and entry_max else entry_min,
+                "stopLoss": sl,
+                "target1": tp1,
+                "target2": tp2,
+                "rrRatio": rr,
+            },
+            "plain_english_story": (
+                f"{sym} has been staged for window {proj_date} with {conf}% institutional confluence "
+                f"(entry corridor ₹{entry_min:,.2f} – ₹{entry_max:,.2f}, stop ₹{sl:,.2f}, target ₹{tp1:,.2f})."
+            ),
+        }
+        sub, html = build_email_2_execution_trigger(opp_stub, capital=100000.0)
+        return send_v2_email("tracker_staged_v2", sub, html, dedup_key=f"staged:{sym}:{proj_date}", force=force)
+    except Exception as e:
+        return {"ok": False, "error": f"V2 tracker staged alert failed: {e}"}
 
 
 def send_drip_event_alert(
@@ -956,73 +964,47 @@ def send_drip_event_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches automated flash updates while a setup is in the Tracker Bucket.
-    Events: BULK_DEAL, DELIVERY_SPIKE, OI_SHIFT, NEWS_ALERT.
+    Dispatches V2 Tier-1 Portfolio Intelligence Flash (#7) for real-time tracked symbol events
+    (BULK_DEAL, DELIVERY_SPIKE, OI_SHIFT, NEWS_ALERT) — replaces legacy V1 dark-terminal HTML.
     """
     sym = symbol.upper()
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    badge_colors = {
-        "BULK_DEAL": "#FFCC00",
-        "DELIVERY_SPIKE": "#00FF88",
-        "OI_SHIFT": "#00D4FF",
-        "NEWS_ALERT": "#FF7700"
-    }
-    badge_col = badge_colors.get(event_type, "#00D4FF")
-
-    # Titles & Subject
     if event_type == "BULK_DEAL":
-        subject = f"⚡ [EVENT DRIP] {sym}: Institutional {details.get('deal_kind', 'Block')} Deal Detected"
-        headline = f"Institutional Flow: {details.get('deal_type', 'BUY')} of {details.get('quantity', 0):,} shares at ₹{details.get('price', 0):,.2f} (₹{details.get('value_cr', 0)} Cr)"
-        extra_info = f"Client: {details.get('client_name')}"
+        cat = "TIER-1 INSTITUTIONAL BLOCK / BULK DEAL"
+        headline = f"Institutional {details.get('deal_type', 'BUY')}: {details.get('quantity', 0):,} shares at ₹{details.get('price', 0):,.2f} (₹{details.get('value_cr', 0)} Cr)"
+        impact = f"Executed by {details.get('client_name', 'Institutional Desk')} — confirms live smart-money accumulation on {sym}."
+        guidance = f"Setup remains active in your V2 Radar (window: {details.get('projected_date', 'Active')}). Respect pre-defined entry corridor and structural stop."
     elif event_type == "DELIVERY_SPIKE":
-        subject = f"⚡ [EVENT DRIP] {sym}: Delivery Volume Absorption Spike ({details.get('deliverable_pct')}%)"
-        headline = f"Bhavcopy Delivery Surge: {details.get('deliverable_pct')}% Deliverable ({details.get('volume_surge_multiple')}x 20-day mean)"
-        extra_info = f"Quantity: {details.get('deliverable_qty', 0):,} shares (20D baseline: {details.get('avg_20d_qty', 0):,})"
+        cat = "BHAVCOPY DELIVERY ABSORPTION SURGE"
+        headline = f"{details.get('deliverable_pct')}% Delivery Absorption ({details.get('volume_surge_multiple')}x 20-Day Mean)"
+        impact = f"Deliverable volume jumped to {details.get('deliverable_qty', 0):,} shares vs 20-day average of {details.get('avg_20d_qty', 0):,} shares."
+        guidance = "Strong institutional hand-off detected. Keep your GTT limit armed inside the verified entry corridor without chasing."
     elif event_type == "OI_SHIFT":
-        subject = f"⚡ [EVENT DRIP] {sym}: FII Derivatives Position Shift ({details.get('swing_pct', 0):+,.1f}%)"
-        headline = f"FII Index Long Ratio moved {details.get('swing_pct', 0):+,.1f}% to {details.get('fii_long_pct')}%"
-        extra_info = f"Smart Money Regime: {details.get('smart_money_bias')}"
+        cat = "FII DERIVATIVES POSITIONING SHIFT"
+        headline = f"FII Index Long Ratio Shifted {details.get('swing_pct', 0):+,.1f}% to {details.get('fii_long_pct')}%"
+        impact = f"Smart Money Derivatives Regime updated to: {details.get('smart_money_bias', 'Active')}."
+        guidance = "Verify portfolio beta and active Tail-Hedge / Bear-Pod posture inside the V2 Risk Shield."
     elif event_type == "NEWS_ALERT":
-        subject = f"⚡ [EVENT DRIP] {sym}: FinBERT Breaking High-Impact News"
-        headline = f"High-Conviction Classified: {details.get('title', '')[:100]}"
-        extra_info = f"Sentiment: {details.get('sentiment_label')} | Source: {details.get('source')}"
+        cat = "TIER-1 FINBERT CATALYST WIRE"
+        headline = str(details.get("title", "Material Catalyst Detected"))[:110]
+        impact = f"FinBERT Sentiment: {details.get('sentiment_label', 'High Impact')} | Source: {details.get('source', 'Market Wire')}."
+        guidance = "Review the updated 2-Page Institutional Dossier before adjusting position sizing."
     else:
-        subject = f"⚡ [EVENT DRIP] {sym}: Microstructure Tracker Update ({event_type})"
-        headline = f"Event Triggered: {event_type}"
-        extra_info = str(details)
+        cat = f"V2 MICROSTRUCTURE FLASH · {event_type}"
+        headline = f"Tracked Event Detected on {sym}"
+        impact = str(details)[:260]
+        guidance = "Inspect live V2 Alpha Radar & Dossier for updated risk-reward."
 
-    html = f"""<!DOCTYPE html>
-<html>
-<body style="margin:0;padding:16px;background:#060F16;font-family:'Courier New',monospace;color:#d0e0f0;">
-  <div style="max-width:700px;margin:0 auto;background:#0D1B2A;border:1px solid #1E3A5A;padding:20px;border-radius:4px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <span style="background:#09121c;color:{badge_col};border:1px solid {badge_col};padding:3px 8px;font-size:11px;font-weight:bold;">
-        EVENT DRIP INTELLIGENCE &bull; {event_type}
-      </span>
-      <span style="font-size:11px;color:#70889c;">{now_str}</span>
-    </div>
-    <div style="font-size:18px;color:#ffffff;font-weight:bold;margin-top:12px;">
-      {sym}: {headline}
-    </div>
-    <div style="margin-top:10px;font-size:13px;color:#a0b8c8;background:#081420;padding:12px;border-left:3px solid {badge_col};">
-      {extra_info}
-    </div>
-    <div style="margin-top:14px;font-size:11px;color:#70889c;">
-      Setup Status: <strong>STAGED IN TRACKER BUCKET</strong> &bull; Window: {details.get('projected_date', 'Pending')}
-    </div>
-  </div>
-</body>
-</html>"""
-
-    wa_text = (
-        f"⚡ EVENT DRIP: {sym} [{event_type}]\n"
-        f"▸ {headline}\n"
-        f"▸ {extra_info}\n"
-        f"Tracker status active &bull; Vprofitables Radar"
+    from core.v2_email_engine import build_email_7_tier1_portfolio_flash, send_v2_email
+    sub, html = build_email_7_tier1_portfolio_flash(
+        symbol=sym,
+        name=details.get("name", sym),
+        event_category=cat,
+        headline=headline,
+        impact_summary=impact,
+        action_guidance=guidance,
     )
-
-    return _dispatch_alert(subject, html, wa_text, force=True) if force else _dispatch_alert(subject, html, wa_text)
+    dedup = f"drip:{sym}:{event_type}:{date.today().isoformat()}:{headline[:40]}"
+    return send_v2_email("7_tier1_flash", sub, html, dedup_key=dedup, force=force)
 
 
 def send_execution_trigger_alert(
@@ -1032,88 +1014,44 @@ def send_execution_trigger_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches the high-priority EXECUTION GREEN LIGHT alert when 3+ gates pass.
+    Dispatches V2 Execution Trigger (#2) with 2-Page Institutional Research Dossier PDF attached
+    when 3+ microstructure checkpoints pass (replaces legacy V1 dark HTML).
     """
     sym = symbol.upper()
-    entry_min = signal_data.get("projected_entry_min", signal_data.get("entry", 0.0))
-    entry_max = signal_data.get("projected_entry_max", signal_data.get("entry", 0.0))
-    mid_entry = signal_data.get("entry", round((entry_min + entry_max) / 2.0, 2))
-    sl = signal_data.get("stop_loss", 0.0)
-    tp1 = signal_data.get("target1", 0.0)
-    tp2 = signal_data.get("target2", 0.0)
+    passed_count = sum(1 for g in (gates_detail or {}).values() if g.get("passed"))
+    try:
+        from core.v2_email_engine import send_buy_zone_confirmation_email
+        res = send_buy_zone_confirmation_email(symbol=sym, force=force)
+        if res.get("ok"):
+            return res
+    except Exception:
+        pass
+
+    # Fallback V2 clean execution card with exact checkpoint summary
+    entry_min = float(signal_data.get("projected_entry_min", signal_data.get("entry", 0.0)) or 0.0)
+    entry_max = float(signal_data.get("projected_entry_max", signal_data.get("entry", 0.0)) or 0.0)
+    mid_entry = float(signal_data.get("entry", round((entry_min + entry_max) / 2.0, 2)) or 0.0)
+    sl = float(signal_data.get("stop_loss", 0.0) or 0.0)
+    tp1 = float(signal_data.get("target1", 0.0) or 0.0)
+    tp2 = float(signal_data.get("target2", 0.0) or 0.0)
     rr = signal_data.get("rr_ratio", 2.0)
 
-    passed_count = sum(1 for g in gates_detail.values() if g.get("passed"))
-    subject = f"🟢 [EXECUTION GREEN LIGHT] {sym} — 4-Checkpoint Gate Verified ({passed_count}/4 Passed)"
-
-    gates_tr = ""
-    for gate_key, g_info in gates_detail.items():
-        g_name = gate_key.replace("gate", "Gate ").replace("_", " ").title()
-        p_badge = '<span style="color:#00FF88;font-weight:bold;">PASSED (VERIFIED)</span>' if g_info.get("passed") else '<span style="color:#FF3355;">FAILED</span>'
-        gates_tr += f"""
-        <tr style="border-bottom:1px solid #1a2a3a;">
-          <td style="padding:7px 10px;color:#ffffff;font-weight:bold;">{g_name}</td>
-          <td style="padding:7px 10px;">{p_badge}</td>
-          <td style="padding:7px 10px;color:#a0b8c8;font-size:11px;">{g_info.get('detail', '')}</td>
-        </tr>"""
-
-    html = f"""<!DOCTYPE html>
-<html>
-<body style="margin:0;padding:16px;background:#060F16;font-family:'Courier New',monospace;color:#d0e0f0;">
-  <div style="max-width:800px;margin:0 auto;background:#0D1B2A;border:2px solid #00FF88;padding:24px;border-radius:4px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <div style="background:#003318;color:#00FF88;border:1px solid #00FF88;padding:6px 14px;font-size:14px;font-weight:bold;letter-spacing:1px;">
-        🟢 EXECUTION GREEN LIGHT &bull; ACTIONABLE BUY
-      </div>
-      <div style="font-size:18px;font-weight:bold;color:#00D4FF;">{sym}</div>
-    </div>
-
-    <div style="margin-top:16px;font-size:14px;color:#ffffff;line-height:1.6;">
-      All 4 microstructure gates have been evaluated. <strong>{passed_count} of 4 checkpoints are verified.</strong>
-      Setup has transitioned from Tracker Bucket to <strong>EXECUTION READY</strong>.
-    </div>
-
-    <div style="display:flex;flex-wrap:wrap;gap:10px;margin:18px 0;">
-      <div style="flex:1;min-width:140px;background:#091420;padding:12px;border-left:3px solid #FFCC00;">
-        <div style="font-size:10px;color:#70889c;">EXECUTION CORRIDOR</div>
-        <div style="font-size:15px;font-weight:bold;color:#FFCC00;margin-top:3px;">₹{entry_min:,.2f} – ₹{entry_max:,.2f}</div>
-      </div>
-      <div style="flex:1;min-width:120px;background:#091420;padding:12px;border-left:3px solid #FF3355;">
-        <div style="font-size:10px;color:#70889c;">STRICT STOP LOSS</div>
-        <div style="font-size:15px;font-weight:bold;color:#FF3355;margin-top:3px;">₹{sl:,.2f}</div>
-      </div>
-      <div style="flex:1;min-width:120px;background:#091420;padding:12px;border-left:3px solid #00FF88;">
-        <div style="font-size:10px;color:#70889c;">TARGET 1 (50% SCALE)</div>
-        <div style="font-size:15px;font-weight:bold;color:#00FF88;margin-top:3px;">₹{tp1:,.2f}</div>
-      </div>
-      <div style="flex:1;min-width:120px;background:#091420;padding:12px;border-left:3px solid #00FF88;">
-        <div style="font-size:10px;color:#70889c;">TARGET 2 (RUNNER)</div>
-        <div style="font-size:15px;font-weight:bold;color:#00FF88;margin-top:3px;">₹{tp2:,.2f}</div>
-      </div>
-    </div>
-
-    <div style="font-size:13px;font-weight:bold;color:#FFCC00;margin-bottom:8px;">CHECKPOINTS VERIFICATION AUDIT:</div>
-    <table style="width:100%;border-collapse:collapse;background:#08131d;font-size:12px;">
-      <thead><tr style="background:#091420;color:#70889c;text-align:left;">
-        <th style="padding:6px 10px;">Checkpoint Gate</th><th style="padding:6px 10px;">Status</th><th style="padding:6px 10px;">Verification Metric</th>
-      </tr></thead>
-      <tbody>{gates_tr}</tbody>
-    </table>
-  </div>
-</body>
-</html>"""
-
-    wa_text = (
-        f"🟢 EXECUTION GREEN LIGHT: {sym}\n"
-        f"Checkpoints Verified: {passed_count}/4 Passed\n\n"
-        f"🎯 BUY CORRIDOR: ₹{entry_min:,.2f} – ₹{entry_max:,.2f}\n"
-        f"🛑 STRICT SL: ₹{sl:,.2f}\n"
-        f"🚀 TP1: ₹{tp1:,.2f} | TP2: ₹{tp2:,.2f}\n"
-        f"⚖️ R:R: {rr}:1\n\n"
-        f"Execution window active. Capital limits enforced."
-    )
-
-    return _dispatch_alert(subject, html, wa_text, force=True) if force else _dispatch_alert(subject, html, wa_text)
+    from core.v2_email_engine import build_email_2_execution_trigger, send_v2_email
+    opp_stub = {
+        "symbol": sym,
+        "name": signal_data.get("name", sym),
+        "horizon_label": f"EXECUTION READY · {passed_count}/4 GATES",
+        "entry": mid_entry,
+        "stop_loss": sl,
+        "target_1": tp1,
+        "execution_plan": {"entryPrice": mid_entry, "stopLoss": sl, "target1": tp1, "target2": tp2, "rrRatio": rr},
+        "plain_english_story": (
+            f"{passed_count} of 4 microstructure verification checkpoints passed on {sym}. "
+            f"Buy corridor ₹{entry_min:,.2f} – ₹{entry_max:,.2f}, strict stop ₹{sl:,.2f}, T1 ₹{tp1:,.2f}, T2 ₹{tp2:,.2f}."
+        ),
+    }
+    sub, html = build_email_2_execution_trigger(opp_stub, capital=100000.0)
+    return send_v2_email("2_execution_trigger", sub, html, dedup_key=f"exec:{sym}:{date.today().isoformat()}", force=force)
 
 
 def send_invalidation_alert(
@@ -1123,40 +1061,18 @@ def send_invalidation_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches the Trade Invalidation / Noise Pruning Notice.
+    Dispatches V2 Capital Shield & Exit / Invalidation Alert (#4) — replaces legacy V1 dark HTML.
     """
     sym = symbol.upper()
-    sl = signal_data.get("stop_loss", 0.0)
-    subject = f"🛑 [TRADE INVALIDATION] {sym} — Setup Aborted / Capital Preserved"
+    entry_px = float(signal_data.get("entry", signal_data.get("projected_entry_min", 100.0)) or 100.0)
+    exit_px = float(signal_data.get("stop_loss", entry_px * 0.96) or (entry_px * 0.96))
 
-    html = f"""<!DOCTYPE html>
-<html>
-<body style="margin:0;padding:16px;background:#060F16;font-family:'Courier New',monospace;color:#d0e0f0;">
-  <div style="max-width:700px;margin:0 auto;background:#180a0e;border:2px solid #FF3355;padding:24px;border-radius:4px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <div style="background:#3a0b14;color:#FF3355;border:1px solid #FF3355;padding:6px 14px;font-size:13px;font-weight:bold;">
-        🛑 TRADE INVALIDATED &bull; NOISE PRUNED
-      </div>
-      <div style="font-size:18px;font-weight:bold;color:#ffffff;">{sym}</div>
-    </div>
-    <div style="margin-top:16px;font-size:14px;color:#ffffff;line-height:1.6;">
-      The forward trading setup staged in the Tracker Bucket has failed verification gates and is permanently aborted.
-    </div>
-    <div style="margin-top:12px;background:#240c12;padding:14px;border-left:3px solid #FF3355;font-size:13px;color:#ffccd5;">
-      <strong>Invalidation Cause:</strong> {reason}
-    </div>
-    <div style="margin-top:16px;font-size:12px;color:#a0b8c8;">
-      🛡️ <strong>Rule 1 Preserved:</strong> Capital safety is paramount. The order is purged from active triggers.
-    </div>
-  </div>
-</body>
-</html>"""
-
-    wa_text = (
-        f"🛑 TRADE INVALIDATION: {sym}\n"
-        f"Status: ABORTED / NOISE PRUNED\n"
-        f"Reason: {reason}\n"
-        f"Action: Capital preserved. Do NOT enter setup."
+    from core.v2_email_engine import build_email_4_capital_shield_exit, send_v2_email
+    sub, html = build_email_4_capital_shield_exit(
+        symbol=sym,
+        name=signal_data.get("name", sym),
+        entry_px=entry_px,
+        exit_px=exit_px,
+        reason=reason,
     )
-
-    return _dispatch_alert(subject, html, wa_text, force=True) if force else _dispatch_alert(subject, html, wa_text)
+    return send_v2_email("4_capital_shield", sub, html, dedup_key=f"inv:{sym}:{date.today().isoformat()}", force=force)

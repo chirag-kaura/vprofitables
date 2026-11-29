@@ -283,6 +283,13 @@ def main() -> int:
         all_results.append(r_gw)
         logger.log(f"  -> {r_gw['step']:26s} : {r_gw['status']:12s} ({r_gw['sec']}s | {r_gw.get('detail', '')})")
 
+        # Dispatch V2 Institutional Email Briefs (Daily Post-Market Brief #1 + Sunday Wealth Review #6)
+        if run_mode in ("POSTCLOSE_1545", "NIGHTLY_2100"):
+            from core.v2_email_engine import dispatch_scheduled_v2_briefs
+            r_em = _run_py_fn("v2_institutional_emails", lambda: dispatch_scheduled_v2_briefs(run_mode=run_mode))
+            all_results.append(r_em)
+            logger.log(f"  -> {r_em['step']:26s} : {r_em['status']:12s} ({r_em['sec']}s)")
+
         # Optional Hybrid Cloud Sync: if HF_TOKEN & HF_DATASET_REPO are configured (Path C),
         # push updated Silver Parquet & Gold V-Tensor to your Private HuggingFace Dataset and hot-reload Space.
         if os.environ.get("HF_TOKEN") and os.environ.get("HF_DATASET_REPO") and not os.environ.get("GITHUB_ACTIONS"):

@@ -13,6 +13,7 @@ Drives all 7 High-Signal V2 Email Archetypes strictly from V2UnifiedBrain:
 """
 
 import hashlib
+import os
 import smtplib
 from datetime import datetime, date
 from email.mime.multipart import MIMEMultipart
@@ -24,7 +25,12 @@ from core.notifier import _load_cfg, _check_already_dispatched, _record_dispatch
 from core.v2_unified_brain import V2UnifiedBrain
 from core.v2_dossier_pdf import render_dossier_pdf_bytes
 
-APP_BASE_URL = "http://localhost:5173"
+APP_BASE_URL = (
+    os.environ.get("V2_APP_BASE_URL")
+    or os.environ.get("CLOUD_APP_URL")
+    or os.environ.get("HF_SPACE_URL")
+    or "https://vprofitables-v2-hyper.onrender.com"
+).rstrip("/")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -488,9 +494,9 @@ def send_v2_email(
     attachments: Optional[List[Tuple[str, bytes, str]]] = None,
 ) -> Dict[str, Any]:
     cfg = _load_cfg()
-    email_from = cfg.get("EMAIL_FROM", "").strip()
-    email_pass = cfg.get("EMAIL_PASS", "").strip()
-    email_to = cfg.get("EMAIL_TO", "").strip()
+    email_from = str(cfg.get("EMAIL_FROM", "")).strip()
+    email_pass = str(cfg.get("EMAIL_PASS", "")).replace(" ", "").strip()
+    email_to = str(cfg.get("EMAIL_TO", "")).strip()
 
     if not email_from or not email_pass or not email_to:
         return {
@@ -617,3 +623,54 @@ def generate_all_7_v2_emails(brain: Optional[V2UnifiedBrain] = None) -> List[Dic
         {"id": "6_sunday_wealth", "subject": e6_sub, "html": e6_html},
         {"id": "7_tier1_flash", "subject": e7_sub, "html": e7_html},
     ]
+
+
+def dispatch_scheduled_v2_briefs(
+    run_mode: str = "NIGHTLY_2100",
+    force: bool = False,
+    brain: Optional[V2UnifiedBrain] = None,
+) -> Dict[str, Any]:
+    """
+    Dispatches the scheduled V2 Institutional Email Briefs (deduplicated via SHA-256):
+      - Daily Post-Market Opportunities Brief (#1) once per day on POSTCLOSE_1545 / NIGHTLY_2100.
+      - Sunday Wealth & Alpha Review (#6) automatically on Sundays (weekday == 6).
+    """
+    b = brain or V2UnifiedBrain()
+    today = date.today()
+    results: Dict[str, Any] = {"mode": run_mode, "date": today.isoformat(), "sent": []}
+
+    # 1. Daily Opportunities Brief (Email #1) — once per trading/calendar day
+    try:
+        sub1, html1 = build_email_1_daily_opportunities_brief(b)
+        r1 = send_v2_email(
+            email_type="1_daily_brief",
+            subject=sub1,
+            html_body=html1,
+            dedup_key=f"daily_brief:{today.isoformat()}",
+            force=force,
+        )
+        results["daily_brief"] = r1
+        if r1.get("ok") and not r1.get("skipped"):
+            results["sent"].append("1_daily_brief")
+    except Exception as e:
+        results["daily_brief"] = {"ok": False, "error": str(e)}
+
+    # 2. Sunday Wealth & Alpha Review (Email #6) — Sundays only
+    if today.weekday() == 6 or force:
+        try:
+            sub6, html6 = build_email_6_sunday_wealth_review(b)
+            iso_yr, iso_wk, _ = today.isocalendar()
+            r6 = send_v2_email(
+                email_type="6_sunday_wealth",
+                subject=sub6,
+                html_body=html6,
+                dedup_key=f"sunday_wealth:{iso_yr}-W{iso_wk:02d}",
+                force=force,
+            )
+            results["sunday_wealth"] = r6
+            if r6.get("ok") and not r6.get("skipped"):
+                results["sent"].append("6_sunday_wealth")
+        except Exception as e:
+            results["sunday_wealth"] = {"ok": False, "error": str(e)}
+
+    return results
