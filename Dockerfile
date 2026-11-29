@@ -7,14 +7,14 @@
 # ============================================================================
 
 # ── STAGE 1: BUILD CODE-SPLIT REACT SPA ──────────────────────────────────────
-FROM node:22-alpine AS frontend-builder
+FROM node:22-slim AS frontend-builder
 WORKDIR /build/frontend
 
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm ci --no-audit --no-fund
+COPY frontend/package.json ./
+RUN npm install --no-audit --no-fund
 
 COPY frontend/ ./
-RUN npm run build
+RUN npx vite build
 
 
 # ── STAGE 2: PYTHON V-HYPER BACKEND RUNTIME ──────────────────────────────────
