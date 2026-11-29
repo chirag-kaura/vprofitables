@@ -24,7 +24,15 @@ class VPulseSocketClient {
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const host = window.location.port === '5173' ? `${window.location.hostname}:5050` : window.location.host;
-      this.ws = new WebSocket(`${proto}//${host}/ws/v2/stream`);
+      const tok =
+        localStorage.getItem('vprof_token') ||
+        localStorage.getItem('token') ||
+        localStorage.getItem('auth_token') ||
+        '';
+      if (!tok) {
+        return; // Wait until user is authenticated before opening tenant-isolated WebSocket
+      }
+      this.ws = new WebSocket(`${proto}//${host}/ws/v2/stream?token=${encodeURIComponent(tok)}`);
 
       this.ws.onopen = () => {
         this.connected = true;

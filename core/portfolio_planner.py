@@ -20,12 +20,18 @@ def _db():
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
-def get_active_risk_settings() -> dict:
+def get_active_risk_settings(user_id: Optional[str] = None) -> dict:
     conn = _db()
     try:
-        row = conn.execute(
-            "SELECT capital,max_risk_pct,max_positions,daily_loss_limit,max_sector_pct,kill_switch,max_position_pct,max_correlation_exposure FROM risk_settings WHERE id=1"
-        ).fetchone()
+        if user_id:
+            row = conn.execute(
+                "SELECT capital,max_risk_pct,max_positions,daily_loss_limit,max_sector_pct,kill_switch,max_position_pct,max_correlation_exposure FROM risk_settings WHERE user_id=? ORDER BY id DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT capital,max_risk_pct,max_positions,daily_loss_limit,max_sector_pct,kill_switch,max_position_pct,max_correlation_exposure FROM risk_settings ORDER BY id DESC LIMIT 1"
+            ).fetchone()
         if row:
             return {
                 "capital": float(row[0]),

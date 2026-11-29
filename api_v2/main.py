@@ -18,17 +18,31 @@ from datetime import date, datetime
 from typing import Any, Dict, Optional, Set
 
 import httpx
-from fastapi import FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
+from pathlib import Path
+from fastapi import Depends, FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from prometheus_client import Counter, Gauge, Histogram, generate_latest, CONTENT_TYPE_LATEST
 
+from core.auth import decode_access_token, load_project_env, verify_unsubscribe_token
+load_project_env()
+
+from api_v2.auth import AuthenticatedUser, get_current_user, require_admin, router as v3_auth_router
 from api_v2.cache import VHyperCache
+from api_v2.consumer_bff import router as v3_consumer_router
+from api_v2.copilot_v3 import router as v3_copilot_router
+from core.user_store import (
+    get_user_db_connection,
+    get_user_notification_prefs,
+    init_user_oltp_schema,
+    update_user_notification_prefs,
+)
+from core.v3_schema import init_v3_schema
 from data_platform.duckdb_dal import V2DuckDBLakehouse
 from data_platform.event_bus import VPulseEventBus
 from data_platform.lakehouse import LAKE_ROOT
 from data_platform.v_tensor import VTensorEngine
-from core.paths import DB_PATH, get_db_connection
+from core.paths import BASE_DIR, DB_PATH, get_db_connection
 
 LEGACY_BASE_URL = os.environ.get("V2_LEGACY_URL", "http://127.0.0.1:5051")
 OTLP_ENDPOINT = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
@@ -46,23 +60,35 @@ CACHE_MISS_COUNTER = Counter("v2_cache_misses_total", "L1/L2 Valkey cache misses
 VTENSOR_LATENCY = Histogram("v2_vtensor_compute_ms", "V-Tensor Numba AVX-512 compute ms", buckets=(5, 10, 20, 50, 100, 250, 500))
 WS_CLIENTS_GAUGE = Gauge("v2_ws_active_clients", "Active V-Pulse WebSocket subscribers")
 
-# Active WebSocket clients
-_ws_clients: Set[WebSocket] = set()
+# Active authenticated WebSocket clients: socket -> user_id (strict per-tenant isolation)
+_ws_clients: Dict[WebSocket, str] = {}
 _http_client: Optional[httpx.AsyncClient] = None
 
 
 async def _ws_fanout(subject: str, envelope: Dict[str, Any]) -> None:
     if not _ws_clients:
         return
+    # Enforce strict per-tenant delivery for user-scoped subjects (`user.<uid>.*` or target_user_id)
+    target_uid: Optional[str] = None
+    if subject.startswith("user."):
+        parts = subject.split(".")
+        if len(parts) >= 2:
+            target_uid = parts[1]
+    data_obj = envelope.get("data")
+    if not target_uid and isinstance(data_obj, dict) and data_obj.get("target_user_id"):
+        target_uid = str(data_obj["target_user_id"])
+
     msg = json.dumps(envelope, default=str)
     dead = []
-    for ws in list(_ws_clients):
+    for ws, uid in list(_ws_clients.items()):
+        if target_uid and uid != target_uid:
+            continue
         try:
             await ws.send_text(msg)
         except Exception:
             dead.append(ws)
     for d in dead:
-        _ws_clients.discard(d)
+        _ws_clients.pop(d, None)
     WS_CLIENTS_GAUGE.set(len(_ws_clients))
 
 
@@ -87,6 +113,8 @@ def _setup_opentelemetry(app: FastAPI) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _http_client
+    await asyncio.to_thread(init_v3_schema, DB_PATH)
+    await asyncio.to_thread(init_user_oltp_schema)
     _http_client = httpx.AsyncClient(
         base_url=LEGACY_BASE_URL,
         timeout=httpx.Timeout(60.0, connect=5.0),
@@ -98,25 +126,20 @@ async def lifespan(app: FastAPI):
     bus.subscribe_local("*", _ws_fanout)
     print(f"  [V-HYPER] FastAPI Gateway booting | Cache={VHyperCache.get().stats()['mode']} | Bus={mode}", flush=True)
 
-    # Background non-blocking warmup of DuckDB + V-Tensor + Valkey Cache
+    # Background non-blocking warmup of shared market read caches ONLY (NEVER global portfolio caches!)
     async def _bg_warm():
         try:
             await asyncio.to_thread(V2DuckDBLakehouse.get().register_views)
             await asyncio.to_thread(VTensorEngine.get().warmup)
-            # Pre-warm opportunities & portfolio health into Valkey/Redis L2
             from core.v2_unified_brain import V2UnifiedBrain
-            from core.v2_wealth_advisor import build_portfolio_wealth_audit
             from core.v2_tail_hedge import evaluate_tail_hedge_shield
-            from core.v2_bear_pod import build_live_bear_pod_playbook
             c = VHyperCache.get()
             opps = await asyncio.to_thread(
                 lambda: V2UnifiedBrain().scan_live_opportunities(limit=18, inv_type="all", risk_pref="balanced", limit_per_desk=6)
             )
             c.set_json("brain_opps_18_6_all_balanced_", opps, ttl_seconds=600)
-            c.set_json("portfolio_health_balanced_0.0_0.0", await asyncio.to_thread(build_portfolio_wealth_audit, "balanced", 0.0, 0.0, DB_PATH), ttl_seconds=300)
             c.set_json("tail_hedge", await asyncio.to_thread(evaluate_tail_hedge_shield, DB_PATH), ttl_seconds=300)
-            c.set_json("bear_pod_100000.0_1.0", await asyncio.to_thread(build_live_bear_pod_playbook, 100000.0, 1.0, DB_PATH), ttl_seconds=300)
-            print(f"  [V-HYPER] Warmup complete | V-Tensor AVX-512 ready | {opps.get('count', 0)} opps cached in L1/L2!", flush=True)
+            print(f"  [V-HYPER] Warmup complete | V-Tensor AVX-512 ready | {opps.get('count', 0)} shared opps cached!", flush=True)
         except Exception as e:
             print(f"  [V-HYPER] Background warmup notice: {e}", flush=True)
 
@@ -127,18 +150,30 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Vprofitables V2 Hyper-Speed Gateway",
-    version="2.6.0-hyper",
+    title="Vprofitables V2 Hyper Gateway",
+    version="3.0.0-glass-shield",
     lifespan=lifespan,
 )
+_env_origins = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+_allowed_origins = _env_origins or [
+    "http://localhost:5050",
+    "http://127.0.0.1:5050",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Preview-Tier", "Idempotency-Key", "X-Sync-Secret"],
 )
 _setup_opentelemetry(app)
+
+# Mount V3 Multi-User Auth, Glass-Shield Consumer BFF & Voice Co-Pilot routers
+app.include_router(v3_auth_router)
+app.include_router(v3_consumer_router)
+app.include_router(v3_copilot_router)
 
 
 @app.middleware("http")
@@ -183,28 +218,34 @@ async def v2_platform_health():
 
 
 @app.get("/api/v2/platform/contracts")
-async def v2_run_contracts():
+async def v2_run_contracts(_admin: AuthenticatedUser = Depends(require_admin)):
     from data_platform.contracts import run_all_data_contracts
     return await asyncio.to_thread(run_all_data_contracts)
 
 
 @app.get("/api/v2/platform/pipeline/run")
-async def v2_run_pipeline():
+async def v2_run_pipeline(_admin: AuthenticatedUser = Depends(require_admin)):
     from data_platform.pipelines import run_medallion_refresh_dag
     return await asyncio.to_thread(run_medallion_refresh_dag)
 
 
-# ── V-PULSE REAL-TIME WEBSOCKET & EVENT PUBLISH ──────────────────────────────
+# ── V-PULSE AUTHENTICATED MULTI-TENANT WEBSOCKET & ADMIN EVENT PUBLISH ───────
 @app.websocket("/ws/v2/stream")
 async def ws_v2_stream(ws: WebSocket):
+    raw_tok = ws.query_params.get("token") or ws.headers.get("authorization") or ""
+    claims = decode_access_token(raw_tok) if raw_tok else None
+    uid = (claims.get("user_id") or claims.get("id")) if isinstance(claims, dict) else None
+    if not uid:
+        await ws.close(code=4401)
+        return
     await ws.accept()
-    _ws_clients.add(ws)
+    _ws_clients[ws] = str(uid)
     WS_CLIENTS_GAUGE.set(len(_ws_clients))
     try:
         await ws.send_text(json.dumps({
             "subject": "system.connected",
             "ts_ms": int(time.time() * 1000),
-            "data": {"engine": "V2_HYPER_2.6", "bus_mode": VPulseEventBus.get().status()["mode"]},
+            "data": {"engine": "V2_HYPER_2.6", "user_id": str(uid), "bus_mode": VPulseEventBus.get().status()["mode"]},
         }))
         while True:
             msg = await ws.receive_text()
@@ -213,12 +254,22 @@ async def ws_v2_stream(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
-        _ws_clients.discard(ws)
+        _ws_clients.pop(ws, None)
         WS_CLIENTS_GAUGE.set(len(_ws_clients))
 
 
 @app.post("/api/v2/pulse/publish")
 async def v2_pulse_publish(request: Request):
+    # Require either verified ADMIN JWT or internal X-Sync-Secret (blocks public event injection!)
+    sync_secret = os.environ.get("HF_SYNC_SECRET", "").strip()
+    got_secret = (request.headers.get("X-Sync-Secret") or "").strip()
+    authorized = bool(sync_secret and got_secret and got_secret == sync_secret)
+    if not authorized:
+        raw_tok = request.headers.get("Authorization") or ""
+        claims = decode_access_token(raw_tok) if raw_tok else None
+        role = str((claims or {}).get("role", "")).upper()
+        if role != "ADMIN":
+            return JSONResponse({"status": "error", "message": "Admin authentication required"}, status_code=403)
     body = await request.json()
     subj = str(body.get("subject", "brain.signal.custom"))
     payload = body.get("data", {})
@@ -397,8 +448,14 @@ async def v2_backtest(
 
 
 @app.get("/api/v2/advisor/portfolio_health")
-async def v2_portfolio_health(risk: str = "balanced", cash: float = 0.0, gold: float = 0.0, refresh: int = 0):
-    ck = f"portfolio_health_{risk}_{cash}_{gold}"
+async def v2_portfolio_health(
+    risk: str = "balanced",
+    cash: float = 0.0,
+    gold: float = 0.0,
+    refresh: int = 0,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    ck = f"u:{user.id}:portfolio_health_{risk}_{cash}_{gold}"
     cache = VHyperCache.get()
     if not refresh:
         cached = cache.get_json(ck)
@@ -407,13 +464,13 @@ async def v2_portfolio_health(risk: str = "balanced", cash: float = 0.0, gold: f
             return cached
     CACHE_MISS_COUNTER.inc()
     from core.v2_wealth_advisor import build_portfolio_wealth_audit
-    out = await asyncio.to_thread(build_portfolio_wealth_audit, risk, cash, gold, DB_PATH)
+    out = await asyncio.to_thread(build_portfolio_wealth_audit, risk, cash, gold, DB_PATH, user.id)
     cache.set_json(ck, out, ttl_seconds=180)
     return out
 
 
 @app.get("/api/v2/brain/tail_hedge")
-async def v2_tail_hedge():
+async def v2_tail_hedge(_admin: AuthenticatedUser = Depends(require_admin)):
     cache = VHyperCache.get()
     cached = cache.get_json("tail_hedge")
     if cached is not None:
@@ -427,8 +484,12 @@ async def v2_tail_hedge():
 
 
 @app.get("/api/v2/brain/bear_pod")
-async def v2_bear_pod(portfolio_value: float = 100000.0, beta: float = 1.0):
-    ck = f"bear_pod_{portfolio_value}_{beta}"
+async def v2_bear_pod(
+    portfolio_value: float = 100000.0,
+    beta: float = 1.0,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    ck = f"u:{user.id}:bear_pod_{portfolio_value}_{beta}"
     cache = VHyperCache.get()
     cached = cache.get_json(ck)
     if cached is not None:
@@ -442,34 +503,113 @@ async def v2_bear_pod(portfolio_value: float = 100000.0, beta: float = 1.0):
 
 
 @app.get("/api/v2/risk/kill_switch")
-async def v2_kill_switch(enabled: str = ""):
+async def v2_kill_switch(enabled: str = "", user: AuthenticatedUser = Depends(get_current_user)):
     from core.v2_hrp_optimizer import load_user_risk_settings
 
     def _toggle():
-        conn = get_db_connection()
+        req = enabled.strip().lower()
+        uconn = get_user_db_connection()
         try:
-            cur = load_user_risk_settings(conn)
-            req = enabled.strip().lower()
+            cur = load_user_risk_settings(uconn, user_id=user.id)
             new_ks = 1 if req in ("1", "true", "on") else (0 if req in ("0", "false", "off") else (0 if cur.get("kill_switch") else 1))
-            row_id = conn.execute("SELECT id FROM risk_settings ORDER BY id DESC LIMIT 1").fetchone()
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            row_id = uconn.execute(
+                "SELECT id FROM risk_settings WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user.id,)
+            ).fetchone()
             if row_id:
-                conn.execute("UPDATE risk_settings SET kill_switch = ? WHERE id = ?", (new_ks, row_id[0]))
+                rid = row_id["id"] if isinstance(row_id, dict) else row_id[0]
+                uconn.execute("UPDATE risk_settings SET kill_switch = ?, updated_at = ? WHERE id = ?", (new_ks, now_iso, rid))
             else:
-                conn.execute("INSERT INTO risk_settings (capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch) VALUES (100000, 1.5, 7, 3.0, 30.0, ?)", (new_ks,))
-            conn.commit()
-            return bool(new_ks), load_user_risk_settings(conn)
+                uconn.execute(
+                    "INSERT INTO risk_settings (user_id, capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch, updated_at) "
+                    "VALUES (?, 100000, 1.5, 7, 3.0, 30.0, ?, ?)",
+                    (user.id, new_ks, now_iso),
+                )
+            uconn.commit()
+            updated = load_user_risk_settings(uconn, user_id=user.id)
         finally:
-            conn.close()
+            uconn.close()
+
+        # Mirror per-user row into legacy SQLite so port 5051 sees consistent state (strictly scoped by user_id)
+        try:
+            mconn = get_db_connection()
+            try:
+                mrow = mconn.execute("SELECT id FROM risk_settings WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user.id,)).fetchone()
+                if mrow:
+                    mconn.execute("UPDATE risk_settings SET kill_switch = ? WHERE id = ?", (new_ks, mrow[0]))
+                else:
+                    mconn.execute(
+                        "INSERT INTO risk_settings (user_id, capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch) "
+                        "VALUES (?, 100000, 1.5, 7, 3.0, 30.0, ?)",
+                        (user.id, new_ks),
+                    )
+                mconn.commit()
+            finally:
+                mconn.close()
+        except Exception:
+            pass
+        return bool(new_ks), updated
 
     ks_bool, updated = await asyncio.to_thread(_toggle)
-    VHyperCache.get().invalidate_prefix("brain_opps_")
-    VHyperCache.get().invalidate_prefix("portfolio_health_")
-    await VPulseEventBus.get().publish("risk.killswitch", {"kill_switch": ks_bool, "user_risk_settings": updated})
-    return {"status": "success", "kill_switch": ks_bool, "user_risk_settings": updated}
+    # Invalidate ONLY this tenant's cache keys (zero cross-tenant thrashing!)
+    VHyperCache.get().invalidate_prefix(f"u:{user.id}:")
+    await VPulseEventBus.get().publish(
+        f"user.{user.id}.risk.killswitch",
+        {"target_user_id": user.id, "kill_switch": ks_bool, "user_risk_settings": updated},
+    )
+    return {"status": "success", "user_id": user.id, "kill_switch": ks_bool, "user_risk_settings": updated}
+
+
+# ── MULTI-TENANT NOTIFICATION PREFERENCES & 1-CLICK SIGNED UNSUBSCRIBE ───────
+@app.get("/api/v2/notifications/preferences")
+async def v2_get_notif_prefs(user: AuthenticatedUser = Depends(get_current_user)):
+    def _read():
+        c = get_user_db_connection()
+        try:
+            return get_user_notification_prefs(c, user.id)
+        finally:
+            c.close()
+    return {"status": "success", "preferences": await asyncio.to_thread(_read)}
+
+
+@app.put("/api/v2/notifications/preferences")
+async def v2_update_notif_prefs(request: Request, user: AuthenticatedUser = Depends(get_current_user)):
+    body = await request.json()
+    def _write():
+        c = get_user_db_connection()
+        try:
+            return update_user_notification_prefs(c, user.id, body)
+        finally:
+            c.close()
+    return {"status": "success", "preferences": await asyncio.to_thread(_write)}
+
+
+@app.get("/api/v2/notifications/unsubscribe")
+async def v2_unsubscribe_one_click(uid: str = "", sig: str = ""):
+    if not verify_unsubscribe_token(uid, sig):
+        return JSONResponse({"status": "error", "message": "Invalid or expired unsubscribe signature"}, status_code=403)
+    def _disable():
+        c = get_user_db_connection()
+        try:
+            return update_user_notification_prefs(c, uid, {"email_enabled": False})
+        finally:
+            c.close()
+    prefs = await asyncio.to_thread(_disable)
+    return {
+        "status": "success",
+        "message": "You have been unsubscribed from Vprofitables emails. You can re-enable anytime in Settings.",
+        "preferences": prefs,
+    }
+
+
+@app.post("/api/v2/notifications/dispatch")
+async def v2_admin_dispatch_notifs(dry_run: bool = False, _admin: AuthenticatedUser = Depends(require_admin)):
+    from core.v2_email_engine import dispatch_scheduled_v2_briefs
+    return await asyncio.to_thread(dispatch_scheduled_v2_briefs, "ADMIN_MANUAL", False, None, dry_run)
 
 
 @app.get("/api/v2/alpha/sync")
-async def v2_alpha_sync():
+async def v2_alpha_sync(_admin: AuthenticatedUser = Depends(require_admin)):
     from core.v2_free_alpha_feeds import sync_all_v2_free_alpha
     from core.v2_concall_rag import sync_filings_guidance_intelligence
     p1 = await asyncio.to_thread(sync_all_v2_free_alpha, DB_PATH)
@@ -542,8 +682,35 @@ async def proxy_legacy_api(full_path: str, request: Request):
             except Exception:
                 pass
         if full_path in ("portfolio_add", "portfolio_close", "portfolio_modify", "portfolio_partial_exit"):
-            VHyperCache.get().invalidate_prefix("portfolio_health_")
+            claims = decode_access_token(request.headers.get("Authorization") or "")
+            uid = (claims.get("user_id") or claims.get("id")) if isinstance(claims, dict) else None
+            if uid:
+                VHyperCache.get().invalidate_prefix(f"u:{uid}:")
         resp_headers = {k: v for k, v in r.headers.items() if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")}
         return Response(content=r.content, status_code=r.status_code, headers=resp_headers, media_type=r.headers.get("content-type"))
     except Exception as e:
         return JSONResponse({"status": "error", "message": f"Legacy backend bridge unavailable ({e})"}, status_code=503)
+
+
+# ── SERVE BUILT REACT PWA DIRECTLY ON PORT 5050 (GOOGLE OAUTH READY!) ────────
+_FRONTEND_DIST = Path(BASE_DIR) / "frontend" / "dist"
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_pwa_spa(full_path: str):
+    if full_path.startswith(("api/", "ws/", "docs", "openapi.json", "redoc", "metrics")):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    if _FRONTEND_DIST.exists():
+        candidate = (_FRONTEND_DIST / full_path).resolve()
+        try:
+            candidate.relative_to(_FRONTEND_DIST.resolve())
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+        except ValueError:
+            pass
+        index_html = _FRONTEND_DIST / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+    return JSONResponse(
+        {"status": "ok", "message": "VPROFITABLES V2-Hyper API Gateway running. Build frontend/dist to serve PWA on port 5050."}
+    )

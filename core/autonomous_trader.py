@@ -56,23 +56,28 @@ def get_db_connection() -> sqlite3.Connection:
     return conn
 
 
-def get_default_portfolio_and_risk(conn: sqlite3.Connection) -> Tuple[str, Dict[str, Any]]:
-    """Fetches the primary portfolio ID and associated risk settings."""
-    # Find primary portfolio
-    pf_row = conn.execute("SELECT id, user_id FROM portfolios LIMIT 1").fetchone()
+def get_default_portfolio_and_risk(conn: sqlite3.Connection, user_id: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+    """Fetches a user's primary portfolio ID and user-scoped risk settings."""
+    if user_id:
+        pf_row = conn.execute("SELECT id, user_id FROM portfolios WHERE user_id = ? ORDER BY created_at ASC LIMIT 1", (user_id,)).fetchone()
+    else:
+        pf_row = conn.execute("SELECT id, user_id FROM portfolios LIMIT 1").fetchone()
     if not pf_row:
-        # Create a default system portfolio if none exists
         pf_id = str(uuid.uuid4())
-        u_row = conn.execute("SELECT id FROM users LIMIT 1").fetchone()
-        user_id = u_row[0] if u_row else "default_user"
+        if not user_id:
+            u_row = conn.execute("SELECT id FROM users LIMIT 1").fetchone()
+            user_id = u_row[0] if u_row else "default_user"
         conn.execute("INSERT INTO portfolios (id, user_id, name, created_at) VALUES (?, ?, 'Primary', ?)",
                      (pf_id, user_id, datetime.now().isoformat()))
         conn.commit()
     else:
         pf_id = pf_row["id"]
+        user_id = user_id or pf_row["user_id"]
 
-    # Fetch risk settings
-    risk_row = conn.execute("SELECT * FROM risk_settings WHERE id = 1").fetchone()
+    # Fetch user-scoped risk settings first
+    risk_row = conn.execute(
+        "SELECT * FROM risk_settings WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,)
+    ).fetchone() if user_id else None
     if not risk_row:
         risk_row = conn.execute("SELECT * FROM risk_settings ORDER BY id ASC LIMIT 1").fetchone()
 

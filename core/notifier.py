@@ -651,19 +651,12 @@ def _build_excel_report(signals: list, scan_date: str, inv_type: str) -> bytes:
 
 def send_signal_batch(signals: list, scan_date: str, inv_type: str) -> Dict:
     """
-    Dispatches the V2 Institutional Daily Opportunities Brief (#1) using the clean
-    Apple/Private-Wealth V2 HTML layout (retires legacy V1 dark-terminal Excel dump).
+    Dispatches personalized 1-to-1 V2 Institutional Daily Briefs via `notification_outbox`
+    respecting each user's role, risk profile, sector exclusions, capital, and opt-in preferences.
     """
     try:
-        from core.v2_email_engine import build_email_1_daily_opportunities_brief, send_v2_email
-        subject, html = build_email_1_daily_opportunities_brief()
-        res = send_v2_email(
-            email_type="1_daily_brief",
-            subject=subject,
-            html_body=html,
-            dedup_key=f"batch_v2:{scan_date}:{inv_type}",
-            force=False,
-        )
+        from core.v2_email_engine import dispatch_scheduled_v2_briefs
+        res = dispatch_scheduled_v2_briefs(run_mode="BATCH_SCAN", force=False)
         return {"ok": bool(res.get("ok")), "channels": {"email": res}}
     except Exception as e:
         return {"ok": False, "channels": {"email": {"ok": False, "error": str(e)}}}
@@ -912,47 +905,13 @@ def send_tracker_staged_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches the V2 Institutional Setup Staged / Induction Notice with the redesigned
-    2-Page Institutional Research Dossier PDF automatically attached (replaces legacy V1 dark HTML).
+    Dispatches 1-to-1 Personalized V2 Setup Staged / Execution Trigger (+ 2-Page PDF Dossier)
+    STRICTLY ONLY to entitled users who hold or watch `symbol` (zero global blast).
     """
     sym = symbol.upper()
-    proj_date = signal_data.get("projected_date", date.today().isoformat())
-    entry_min = float(signal_data.get("projected_entry_min", signal_data.get("entry", 0.0)) or 0.0)
-    entry_max = float(signal_data.get("projected_entry_max", signal_data.get("entry", 0.0)) or 0.0)
-    sl = float(signal_data.get("stop_loss", 0.0) or 0.0)
-    tp1 = float(signal_data.get("target1", 0.0) or 0.0)
-    tp2 = float(signal_data.get("target2", 0.0) or 0.0)
-    rr = signal_data.get("rr_ratio", 2.0)
-    conf = signal_data.get("confidence", 75)
-
     try:
-        from core.v2_email_engine import send_buy_zone_confirmation_email, build_email_2_execution_trigger, send_v2_email
-        # Try full V2 Unified Brain 2-Page PDF Dossier + V2 Apple/Private-Wealth HTML first
-        res_v2 = send_buy_zone_confirmation_email(symbol=sym, force=force)
-        if res_v2.get("ok"):
-            return res_v2
-        # Clean V2 fallback if symbol is outside V2 dossier universe
-        opp_stub = {
-            "symbol": sym,
-            "name": signal_data.get("name", sym),
-            "horizon_label": str(signal_data.get("inv_type", "SWING")).upper(),
-            "entry": round((entry_min + entry_max) / 2.0, 2) if entry_min and entry_max else entry_min,
-            "stop_loss": sl,
-            "target_1": tp1,
-            "execution_plan": {
-                "entryPrice": round((entry_min + entry_max) / 2.0, 2) if entry_min and entry_max else entry_min,
-                "stopLoss": sl,
-                "target1": tp1,
-                "target2": tp2,
-                "rrRatio": rr,
-            },
-            "plain_english_story": (
-                f"{sym} has been staged for window {proj_date} with {conf}% institutional confluence "
-                f"(entry corridor ₹{entry_min:,.2f} – ₹{entry_max:,.2f}, stop ₹{sl:,.2f}, target ₹{tp1:,.2f})."
-            ),
-        }
-        sub, html = build_email_2_execution_trigger(opp_stub, capital=100000.0)
-        return send_v2_email("tracker_staged_v2", sub, html, dedup_key=f"staged:{sym}:{proj_date}", force=force)
+        from core.v2_email_engine import send_buy_zone_confirmation_email
+        return send_buy_zone_confirmation_email(symbol=sym, force=force)
     except Exception as e:
         return {"ok": False, "error": f"V2 tracker staged alert failed: {e}"}
 
@@ -964,47 +923,53 @@ def send_drip_event_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches V2 Tier-1 Portfolio Intelligence Flash (#7) for real-time tracked symbol events
-    (BULK_DEAL, DELIVERY_SPIKE, OI_SHIFT, NEWS_ALERT) — replaces legacy V1 dark-terminal HTML.
+    Dispatches 1-to-1 Personalized V2 Tier-1 Portfolio Intelligence Flash (#7)
+    STRICTLY ONLY to entitled users who hold or watch `symbol`.
     """
     sym = symbol.upper()
     if event_type == "BULK_DEAL":
         cat = "TIER-1 INSTITUTIONAL BLOCK / BULK DEAL"
         headline = f"Institutional {details.get('deal_type', 'BUY')}: {details.get('quantity', 0):,} shares at ₹{details.get('price', 0):,.2f} (₹{details.get('value_cr', 0)} Cr)"
         impact = f"Executed by {details.get('client_name', 'Institutional Desk')} — confirms live smart-money accumulation on {sym}."
-        guidance = f"Setup remains active in your V2 Radar (window: {details.get('projected_date', 'Active')}). Respect pre-defined entry corridor and structural stop."
+        guidance = f"Review your open holding/watchlist limit on {sym} and keep your structural stop active."
     elif event_type == "DELIVERY_SPIKE":
         cat = "BHAVCOPY DELIVERY ABSORPTION SURGE"
         headline = f"{details.get('deliverable_pct')}% Delivery Absorption ({details.get('volume_surge_multiple')}x 20-Day Mean)"
-        impact = f"Deliverable volume jumped to {details.get('deliverable_qty', 0):,} shares vs 20-day average of {details.get('avg_20d_qty', 0):,} shares."
-        guidance = "Strong institutional hand-off detected. Keep your GTT limit armed inside the verified entry corridor without chasing."
+        impact = f"Deliverable volume jumped to {details.get('deliverable_qty', 0):,} shares vs 20-day mean of {details.get('avg_20d_qty', 0):,} shares."
+        guidance = "Strong institutional absorption detected. Respect your pre-defined entry corridor without chasing."
     elif event_type == "OI_SHIFT":
         cat = "FII DERIVATIVES POSITIONING SHIFT"
         headline = f"FII Index Long Ratio Shifted {details.get('swing_pct', 0):+,.1f}% to {details.get('fii_long_pct')}%"
         impact = f"Smart Money Derivatives Regime updated to: {details.get('smart_money_bias', 'Active')}."
-        guidance = "Verify portfolio beta and active Tail-Hedge / Bear-Pod posture inside the V2 Risk Shield."
+        guidance = "Check your personal portfolio beta and Risk Shield posture."
     elif event_type == "NEWS_ALERT":
         cat = "TIER-1 FINBERT CATALYST WIRE"
         headline = str(details.get("title", "Material Catalyst Detected"))[:110]
         impact = f"FinBERT Sentiment: {details.get('sentiment_label', 'High Impact')} | Source: {details.get('source', 'Market Wire')}."
-        guidance = "Review the updated 2-Page Institutional Dossier before adjusting position sizing."
+        guidance = "Inspect the updated 2-Page Institutional Dossier before modifying position size."
     else:
         cat = f"V2 MICROSTRUCTURE FLASH · {event_type}"
         headline = f"Tracked Event Detected on {sym}"
         impact = str(details)[:260]
-        guidance = "Inspect live V2 Alpha Radar & Dossier for updated risk-reward."
+        guidance = "Inspect your V2 Dashboard for updated risk-reward."
 
-    from core.v2_email_engine import build_email_7_tier1_portfolio_flash, send_v2_email
-    sub, html = build_email_7_tier1_portfolio_flash(
+    from core.v2_email_engine import build_email_7_tier1_portfolio_flash, enqueue_targeted_symbol_alert
+    dedup = f"drip:{event_type}:{date.today().isoformat()}:{headline[:32]}"
+    return enqueue_targeted_symbol_alert(
         symbol=sym,
-        name=details.get("name", sym),
-        event_category=cat,
-        headline=headline,
-        impact_summary=impact,
-        action_guidance=guidance,
+        archetype="tier1_flashes",
+        subject_builder=lambda uctx: build_email_7_tier1_portfolio_flash(
+            symbol=sym,
+            name=details.get("name", sym),
+            event_category=cat,
+            headline=headline,
+            impact_summary=impact,
+            action_guidance=guidance,
+            user_id=uctx["user_id"],
+            recipient_name=uctx["display_name"],
+        ),
+        dedup_suffix=dedup,
     )
-    dedup = f"drip:{sym}:{event_type}:{date.today().isoformat()}:{headline[:40]}"
-    return send_v2_email("7_tier1_flash", sub, html, dedup_key=dedup, force=force)
 
 
 def send_execution_trigger_alert(
@@ -1014,44 +979,12 @@ def send_execution_trigger_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches V2 Execution Trigger (#2) with 2-Page Institutional Research Dossier PDF attached
-    when 3+ microstructure checkpoints pass (replaces legacy V1 dark HTML).
+    Dispatches 1-to-1 Personalized V2 Execution Trigger (#2) + 2-Page PDF Dossier
+    STRICTLY ONLY to entitled users who hold or watch `symbol`.
     """
     sym = symbol.upper()
-    passed_count = sum(1 for g in (gates_detail or {}).values() if g.get("passed"))
-    try:
-        from core.v2_email_engine import send_buy_zone_confirmation_email
-        res = send_buy_zone_confirmation_email(symbol=sym, force=force)
-        if res.get("ok"):
-            return res
-    except Exception:
-        pass
-
-    # Fallback V2 clean execution card with exact checkpoint summary
-    entry_min = float(signal_data.get("projected_entry_min", signal_data.get("entry", 0.0)) or 0.0)
-    entry_max = float(signal_data.get("projected_entry_max", signal_data.get("entry", 0.0)) or 0.0)
-    mid_entry = float(signal_data.get("entry", round((entry_min + entry_max) / 2.0, 2)) or 0.0)
-    sl = float(signal_data.get("stop_loss", 0.0) or 0.0)
-    tp1 = float(signal_data.get("target1", 0.0) or 0.0)
-    tp2 = float(signal_data.get("target2", 0.0) or 0.0)
-    rr = signal_data.get("rr_ratio", 2.0)
-
-    from core.v2_email_engine import build_email_2_execution_trigger, send_v2_email
-    opp_stub = {
-        "symbol": sym,
-        "name": signal_data.get("name", sym),
-        "horizon_label": f"EXECUTION READY · {passed_count}/4 GATES",
-        "entry": mid_entry,
-        "stop_loss": sl,
-        "target_1": tp1,
-        "execution_plan": {"entryPrice": mid_entry, "stopLoss": sl, "target1": tp1, "target2": tp2, "rrRatio": rr},
-        "plain_english_story": (
-            f"{passed_count} of 4 microstructure verification checkpoints passed on {sym}. "
-            f"Buy corridor ₹{entry_min:,.2f} – ₹{entry_max:,.2f}, strict stop ₹{sl:,.2f}, T1 ₹{tp1:,.2f}, T2 ₹{tp2:,.2f}."
-        ),
-    }
-    sub, html = build_email_2_execution_trigger(opp_stub, capital=100000.0)
-    return send_v2_email("2_execution_trigger", sub, html, dedup_key=f"exec:{sym}:{date.today().isoformat()}", force=force)
+    from core.v2_email_engine import send_buy_zone_confirmation_email
+    return send_buy_zone_confirmation_email(symbol=sym, force=force)
 
 
 def send_invalidation_alert(
@@ -1061,18 +994,25 @@ def send_invalidation_alert(
     force: bool = False
 ) -> Dict[str, Any]:
     """
-    Dispatches V2 Capital Shield & Exit / Invalidation Alert (#4) — replaces legacy V1 dark HTML.
+    Dispatches 1-to-1 Personalized V2 Capital Shield & Invalidation Alert (#4)
+    STRICTLY ONLY to entitled users who hold or watch `symbol`.
     """
     sym = symbol.upper()
     entry_px = float(signal_data.get("entry", signal_data.get("projected_entry_min", 100.0)) or 100.0)
     exit_px = float(signal_data.get("stop_loss", entry_px * 0.96) or (entry_px * 0.96))
 
-    from core.v2_email_engine import build_email_4_capital_shield_exit, send_v2_email
-    sub, html = build_email_4_capital_shield_exit(
+    from core.v2_email_engine import build_email_4_capital_shield_exit, enqueue_targeted_symbol_alert
+    return enqueue_targeted_symbol_alert(
         symbol=sym,
-        name=signal_data.get("name", sym),
-        entry_px=entry_px,
-        exit_px=exit_px,
-        reason=reason,
+        archetype="portfolio_exits",
+        subject_builder=lambda uctx: build_email_4_capital_shield_exit(
+            symbol=sym,
+            name=signal_data.get("name", sym),
+            entry_px=entry_px,
+            exit_px=exit_px,
+            reason=reason,
+            user_id=uctx["user_id"],
+            recipient_name=uctx["display_name"],
+        ),
+        dedup_suffix=f"inv:{date.today().isoformat()}",
     )
-    return send_v2_email("4_capital_shield", sub, html, dedup_key=f"inv:{sym}:{date.today().isoformat()}", force=force)

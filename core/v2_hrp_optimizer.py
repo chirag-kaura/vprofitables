@@ -150,8 +150,8 @@ def evaluate_continuous_hmm_regime(
     }
 
 
-def load_user_risk_settings(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """Reads user's real SQLite `risk_settings` kill-switch & exposure limits."""
+def load_user_risk_settings(conn: sqlite3.Connection, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Reads per-user `risk_settings` kill-switch & exposure limits (strictly scoped by `user_id`)."""
     defaults = {
         "capital": 100000.0,
         "max_risk_pct": 1.5,
@@ -161,9 +161,17 @@ def load_user_risk_settings(conn: sqlite3.Connection) -> Dict[str, Any]:
         "kill_switch": False,
     }
     try:
-        row = conn.execute(
-            "SELECT capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch FROM risk_settings ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        if user_id:
+            row = conn.execute(
+                "SELECT capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch "
+                "FROM risk_settings WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch "
+                "FROM risk_settings ORDER BY id DESC LIMIT 1"
+            ).fetchone()
         if row:
             return {
                 "capital": float(row[0] or defaults["capital"]),

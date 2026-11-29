@@ -75,12 +75,10 @@ def build_cloud_snapshots(verbose: bool = True) -> Dict[str, Any]:
             eval_map[sym] = o
     snap["v2_evaluations"] = eval_map
 
-    # 2. Wealth Advisor Portfolio Health, Tail Hedge Shield, Bear Pod
-    from core.v2_wealth_advisor import build_portfolio_wealth_audit
+    # 2. Shared Market Tail Hedge Shield & Bear Pod (NO user-specific portfolio data in shared snapshot!)
     from core.v2_tail_hedge import evaluate_tail_hedge_shield
     from core.v2_bear_pod import build_live_bear_pod_playbook
 
-    snap["v2_portfolio_health"] = _safe(lambda: build_portfolio_wealth_audit("balanced", 0.0, 0.0, DB_PATH), {})
     snap["v2_tail_hedge"] = _safe(lambda: evaluate_tail_hedge_shield(DB_PATH), {})
     snap["v2_bear_pod"] = _safe(lambda: build_live_bear_pod_playbook(100000.0, 1.0, DB_PATH), {})
 
@@ -195,14 +193,8 @@ def build_cloud_snapshots(verbose: bool = True) -> Dict[str, Any]:
         snap["smart_deals_radar"] = {"status": "ok", "bulk_deals": bulk_deals, "insider_pit": insiders, "announcements": corp_ann}
         snap["external_sentiment"] = {"status": "ok", "news": news, "global_credit_macro": global_macro}
 
-        # Portfolio positions & risk settings
-        positions = _safe(lambda: _query_db_dicts(conn, "SELECT * FROM portfolio_positions ORDER BY id DESC"), [])
-        risk_cfg = _safe(lambda: _query_db_dicts(conn, "SELECT * FROM risk_settings ORDER BY id DESC LIMIT 1"), [])
-        snap["portfolio_positions"] = positions
-        snap["risk_settings"] = risk_cfg[0] if risk_cfg else {
-            "capital": 100000.0, "max_risk_pct": 1.5, "max_positions": 7,
-            "daily_loss_limit": 3.0, "max_sector_pct": 30.0, "kill_switch": 0,
-        }
+        # SECURITY: Do NOT export private user positions or risk_settings into shared cloud_snapshots.json.gz.
+        # User transactional state lives exclusively in the isolated User OLTP DB (app_users.db / PostgreSQL).
 
         # Fundamentals compact map
         funds = _safe(
