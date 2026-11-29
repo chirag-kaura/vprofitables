@@ -873,20 +873,48 @@ def _get_news_features(conn, symbol: str, date_str: str) -> Tuple[float, float, 
 
 
 def _get_bulk_signal(conn, symbol: str, date_str: str) -> float:
-    """Query net bulk deal signal over the last 7 days (1.0 = Buy, -1.0 = Sell, 0.0 = Neutral)."""
+    """
+    Query institutional smart-deal conviction signal over the last 14 days.
+    Prioritizes cleaned 'institutional_smart_deals' (wash trades removed, tier weighted,
+    and normalized by 20-day ADV) over raw exchange dumps.
+    Returns continuous conviction score [-2.0 to +2.0], where |score| > 1 indicates heavy Tier-1 cornering.
+    """
     key = (symbol, date_str[:10])
     if key in _BULK_SIGNAL_CACHE:
         return _BULK_SIGNAL_CACHE[key]
     try:
         t_dt = date.fromisoformat(date_str[:10])
-        t_start = (t_dt - timedelta(days=7)).isoformat()
+        t_start = (t_dt - timedelta(days=14)).isoformat()
+        
+        # 1. Prefer cleaned Institutional Conviction Index (ICI)
         row = conn.execute("""
-            SELECT SUM(CASE WHEN deal_type = 'BUY' THEN quantity * price ELSE -quantity * price END)
-            FROM bulk_block_deals
+            SELECT SUM(ici_ratio), MAX(has_tier1_buyer), MAX(has_promoter_dump), SUM(net_smart_val_cr)
+            FROM institutional_smart_deals
             WHERE symbol = ? AND deal_date <= ? AND deal_date >= ?
         """, (symbol, date_str[:10], t_start)).fetchone()
-        val = float(row[0]) if row[0] is not None else 0.0
-        res = 1.0 if val > 0 else -1.0 if val < 0 else 0.0
+
+        if row and row[0] is not None:
+            raw_ici = float(row[0] or 0.0)
+            has_tier1 = int(row[1] or 0)
+            has_promoter_dump = int(row[2] or 0)
+            
+            # Continuous normalized score with tier multipliers
+            score = np.clip(raw_ici * 2.0, -2.0, 2.0)
+            if has_tier1 and score > 0:
+                score = min(2.0, score * 1.25)
+            if has_promoter_dump and score < 0:
+                score = max(-2.0, score * 1.5)
+            res = float(round(score, 3))
+        else:
+            # 2. Fallback to raw bulk_block_deals excluding marked mirror trades
+            fb_row = conn.execute("""
+                SELECT SUM(CASE WHEN deal_type = 'BUY' THEN quantity * price ELSE -quantity * price END)
+                FROM bulk_block_deals
+                WHERE symbol = ? AND deal_date <= ? AND deal_date >= ?
+                  AND (is_mirror_trade IS NULL OR is_mirror_trade = 0)
+            """, (symbol, date_str[:10], t_start)).fetchone()
+            val = float(fb_row[0]) if fb_row and fb_row[0] is not None else 0.0
+            res = 1.0 if val > 0 else -1.0 if val < 0 else 0.0
     except Exception:
         res = 0.0
     _BULK_SIGNAL_CACHE[key] = res

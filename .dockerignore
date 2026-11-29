@@ -1,0 +1,43 @@
+# Keep Docker build context tiny & fast (<10 MB instead of 3+ GB)
+# Persistent data is mounted via host volumes in docker-compose.cloud.yml
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.cloud.example
+
+# Heavy runtime data & artifacts (mounted as persistent host volumes)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data_lake/
+logs/
+backups/
+*.parquet
+*.npy
+*.npz
+*.pkl
+*.joblib
+*.onnx
+*.bin
+*.gguf
+
+# Frontend build artifacts (built inside Stage 1 of Dockerfile)
+frontend/node_modules/
+frontend/dist/
+
+# Misc IDE / OS files
+.vscode/
+.idea/
+*.log
+*.tmp
+*.bak

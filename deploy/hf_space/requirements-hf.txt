@@ -1,0 +1,2 @@
+-r /tmp/requirements-cloud.txt
+huggingface_hub>=0.29.0

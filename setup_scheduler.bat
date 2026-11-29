@@ -1,54 +1,40 @@
 @echo off
-title GANN-ASTRO v3.9 -- Schedule Daily 9:00 PM Update
+setlocal
+title VPROFITABLES V2-HYPER - Windows Scheduled Tasks Setup (08:45 / 15:45 / 21:00 IST)
 cd /d "%~dp0"
 
-echo ============================================================
-echo   GANN-ASTRO v3.9 -- Automated Daily Scheduler Setup
-echo ============================================================
-echo.
-echo  Configuring Windows Task Scheduler to run daily at 9:00 PM IST...
-echo  (If your computer is OFF at 9:00 PM, it will automatically
-echo   catch up as soon as you turn your computer back ON)
+echo ============================================================================
+echo   VPROFITABLES V2-HYPER - Headless Windows Scheduler Setup (Path A)
+echo ============================================================================
 echo.
 
-:: Detect Python executable path
-for /f "tokens=*" %%p in ('where python') do (
-    set PY_EXE=%%p
-    goto :found_py
+set "PY_EXE=python"
+if exist "C:\Users\HP\anaconda3\python.exe" (
+    set "PY_EXE=C:\Users\HP\anaconda3\python.exe"
+) else (
+    for /f "tokens=*" %%p in ('where python 2^>nul') do (
+        set "PY_EXE=%%p"
+        goto :found_py
+    )
 )
-
 :found_py
-if "%PY_EXE%"=="" (
-    echo [ERROR] Python not found in PATH!
-    pause
-    exit /b 1
-)
 
-echo [OK] Using Python: %PY_EXE%
-echo [OK] Target Script: %CD%\update_all.py
+set "ROOT_DIR=%~dp0"
+if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
-:: Use PowerShell to register task with missed-schedule catch-up enabled
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$action = New-ScheduledTaskAction -Execute '%PY_EXE%' -Argument 'update_all.py' -WorkingDirectory '%CD%'; $trigger = New-ScheduledTaskTrigger -Daily -At 9:00PM; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable; Register-ScheduledTask -TaskName 'GANN-ASTRO-Daily-Update' -Action $action -Trigger $trigger -Settings $settings -Force"
+echo [OK] Python Executable : %PY_EXE%
+echo [OK] Orchestrator      : %ROOT_DIR%\update_all.py
+echo [OK] Tasks to register :
+echo      1. VPROFITABLES-PreOpen-0845   (08:45 IST Daily - News + US Macro + Flows + Lakehouse)
+echo      2. VPROFITABLES-PostClose-1545 (15:45 IST Daily - Prices + Deals + Flows + Lakehouse)
+echo      3. GANN-ASTRO-Daily-Update     (21:00 IST Daily - Full 5-Stage Institutional Rebuild)
+echo [OK] Safeguards        : Missed Catch-Up, IgnoreNew Lock, Battery Safe, Below-Normal Priority
+echo.
 
-if errorlevel 1 (
-    echo [WARN] PowerShell registration failed. Trying schtasks fallback...
-    schtasks /create /tn "GANN-ASTRO-Daily-Update" /tr "cmd.exe /c cd /d \"%CD%\" && \"%PY_EXE%\" update_all.py" /sc daily /st 21:00 /f
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT_DIR%\scripts\register_windows_tasks.ps1" -PythonExe "%PY_EXE%" -WorkDir "%ROOT_DIR%"
 
+if /I "%1"=="--silent" exit /b 0
+if /I "%1"=="/silent" exit /b 0
 echo.
-echo ============================================================
-echo   [SUCCESS] Daily 9:00 PM IST Task Successfully Scheduled!
-echo ============================================================
-echo.
-echo  Task Name  : GANN-ASTRO-Daily-Update
-echo  Frequency  : Daily at 9:00 PM (21:00 IST)
-echo  Catch-Up   : Enabled (runs immediately if laptop was OFF)
-echo.
-echo  To view or edit the task anytime:
-echo    1. Press Win + R
-echo    2. Type taskschd.msc and press Enter
-echo.
-if /i "%1"=="--silent" goto :skip_pause
-if /i "%1"=="/silent" goto :skip_pause
 pause
-:skip_pause
+exit /b 0

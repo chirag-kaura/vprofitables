@@ -1,0 +1,40 @@
+{
+    admin off
+    auto_https off
+}
+
+:7860 {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    handle /ws/* {
+        reverse_proxy 127.0.0.1:5050 {
+            flush_interval -1
+            header_up Host {host}
+        }
+    }
+
+    @backend_routes path /api/* /docs /docs/* /redoc /openapi.json /metrics /health
+    handle @backend_routes {
+        reverse_proxy 127.0.0.1:5050 {
+            header_up Host {host}
+            transport http {
+                read_timeout 120s
+                write_timeout 120s
+            }
+        }
+    }
+
+    handle {
+        root * /app/static_ui
+        @static_assets path /assets/*
+        header @static_assets Cache-Control "public, max-age=31536000, immutable"
+        try_files {path} /index.html
+        file_server
+    }
+}

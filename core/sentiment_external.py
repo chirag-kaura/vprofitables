@@ -1105,18 +1105,13 @@ def get_external_sentiment(symbol, yfinance_symbol, company_name="", instrument_
                 if cached_date == today_str:
                     cached_data = json.loads(row[0])
                     cached_data["source"] = "CACHE"
-                    if not cached_data.get("llm_extraction"):
-                        try:
-                            from core.management_guidance_engine import extract_management_guidance
-                            cached_data["llm_extraction"] = extract_management_guidance(symbol)
-                        except Exception:
-                            pass
-                    elif cached_data.get("llm_extraction"):
-                        llm = cached_data["llm_extraction"]
-                        if not llm.get("strategic_intent"):
-                            tone = float(llm.get("mgmt_tone", 0) or 0)
-                            llm["strategic_intent"] = ("Management indicates active capital expenditure into capacity expansion, technology modernization, and core vertical growth." if tone >= 0.15 else "Management indicates disciplined capital preservation, steady maintenance capex, and cost absorption.")
-                            llm["margin_guidance"] = ("Operating margins projected stable-to-expanding with operating leverage." if tone >= 0.15 else "Margin stance remains conservative with stringent working capital controls.")
+                    try:
+                        from core.management_guidance_engine import extract_management_guidance
+                        fresh_mgmt = extract_management_guidance(symbol)
+                        cached_data["llm_extraction"] = fresh_mgmt
+                        cached_data["guidance_direction"] = fresh_mgmt.get("guidance_direction", "MAINTAINED GUIDANCE")
+                    except Exception:
+                        pass
                     # Ensure cached headlines have materiality and impact labels
                     all_cached = cached_data.get("all_headlines", [])
                     if all_cached and not all_cached[0].get("impact_label"):

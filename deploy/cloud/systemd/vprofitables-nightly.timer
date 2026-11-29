@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Vprofitables V2-Hyper Full 5-Stage Nightly Rebuild daily at 21:00 IST
+
+[Timer]
+OnCalendar=*-*-* 21:00:00 Asia/Kolkata
+Persistent=true
+RandomizedDelaySec=30
+Unit=vprofitables-nightly.service
+
+[Install]
+WantedBy=timers.target

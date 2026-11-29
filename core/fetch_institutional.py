@@ -944,7 +944,10 @@ def get_institutional_data(symbol: str, days: int = 365) -> dict:
         try: conn.execute("ALTER TABLE bulk_block_deals ADD COLUMN security_name TEXT DEFAULT ''")
         except Exception: pass
     deals = [dict(r) for r in conn.execute("""
-        SELECT deal_date,symbol,security_name,client_name,deal_type,quantity,price,deal_kind
+        SELECT deal_date,symbol,security_name,client_name,deal_type,quantity,price,deal_kind,
+               COALESCE(is_mirror_trade, 0) as is_mirror_trade,
+               COALESCE(entity_tier, 'GENERIC_INSTITUTION') as entity_tier,
+               COALESCE(deal_value_cr, 0.0) as deal_value_cr
         FROM bulk_block_deals WHERE symbol=? AND deal_date>=?
         ORDER BY deal_date DESC
     """, (symbol, cutoff)).fetchall()]
@@ -969,7 +972,9 @@ def get_institutional_data(symbol: str, days: int = 365) -> dict:
     except Exception:
         shareholding = []
     anomalies = [dict(r) for r in conn.execute("""
-        SELECT trade_date,vol_ratio,signal,candle_type,price_change_pct
+        SELECT trade_date,vol_ratio,signal,candle_type,price_change_pct,
+               turnover_cr,adv_turnover_cr,amihud_absorption_ratio,vwap_deviation_pct,
+               institutional_conviction,microstructure_pattern
         FROM volume_anomalies WHERE symbol=? AND trade_date>=?
         ORDER BY trade_date DESC LIMIT 200
     """, (symbol, cutoff)).fetchall()]

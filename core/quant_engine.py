@@ -228,10 +228,24 @@ def fourier_cycle_analysis(closes: List[float], top_n: int = 5) -> Dict:
     freqs = np.fft.rfftfreq(n, d=1)  # d=1 day
     power = np.abs(fft_result) ** 2
 
-    # Find dominant periods (skip DC component at freq=0)
-    valid = (freqs > 0) & (freqs < 0.5)
+    # Find dominant periods: Focus on tradeable swing/position cycles (5 to 120 days)
+    # Exclude macro secular multi-year drift (>180 days) and high-frequency noise (<4 days)
+    periods = np.where(freqs > 0, 1.0 / np.maximum(freqs, 1e-9), 0)
+    valid = (periods >= 5.0) & (periods <= 120.0) & (freqs > 0)
+    if not np.any(valid):
+        # Fallback to broader range if strict window has no peaks
+        valid = (periods >= 4.0) & (periods <= 250.0) & (freqs > 0)
+    
     valid_power = power.copy()
     valid_power[~valid] = 0
+
+    # Calculate local 1-year (252-day) or 2-year slope for anchoring forward projection
+    # Secular multi-decade linear trends distort current price level severely
+    local_window = min(n, 252)
+    local_x = np.arange(local_window)
+    local_prices = prices[-local_window:]
+    local_slope, _ = np.polyfit(local_x, local_prices, 1) if local_window >= 20 else (slope, 0)
+    current_close = float(prices[-1])
 
     # Top cycles by power
     top_indices = np.argsort(valid_power)[-top_n:][::-1]
@@ -241,30 +255,56 @@ def fourier_cycle_analysis(closes: List[float], top_n: int = 5) -> Dict:
             period = round(1 / freqs[idx], 1)
             strength_pct = round(valid_power[idx] / valid_power[valid].sum() * 100, 2)
             phase = np.angle(fft_result[idx])
-            # Days to next peak from today (end of series)
-            days_to_peak = round(((math.pi / 2 - phase) % (2 * math.pi)) / (2 * math.pi / period), 0)
-            days_to_trough = round(((3 * math.pi / 2 - phase) % (2 * math.pi)) / (2 * math.pi / period), 0)
+            
+            # Phase at the CURRENT BAR (end of the series, t = n):
+            # Harmonic term is: cos(2*pi*f*t + phi)
+            # At t = n: current_phase = (2*pi*freqs[idx]*n + phi) mod 2*pi
+            current_phase = (2 * math.pi * freqs[idx] * n + phase) % (2 * math.pi)
+            
+            # Next peak is reached when cos argument advances to next 2*k*pi (or 0 mod 2*pi):
+            days_to_peak = round(((2 * math.pi - current_phase) % (2 * math.pi)) / (2 * math.pi * freqs[idx]))
+            # Next trough is reached when cos argument advances to pi:
+            days_to_trough = round(((math.pi - current_phase) % (2 * math.pi)) / (2 * math.pi * freqs[idx]))
+
+            if days_to_peak == 0:
+                days_to_peak = int(round(period))
+            if days_to_trough == 0:
+                days_to_trough = int(round(period / 2))
+
             dominant.append({
                 "period_days": period,
                 "strength_pct": strength_pct,
-                "phase_deg": round(math.degrees(phase) % 360, 1),
-                "days_to_next_peak":   int(days_to_peak)   if days_to_peak <= period else int(days_to_peak % period),
-                "days_to_next_trough": int(days_to_trough) if days_to_trough <= period else int(days_to_trough % period),
+                "phase_deg": round(math.degrees(current_phase) % 360, 1),
+                "days_to_next_peak":   int(days_to_peak),
+                "days_to_next_trough": int(days_to_trough),
                 "gann_label": _label_gann_cycle(period),
                 "planetary_ruler": _planet_for_period(period),
             })
 
-    # Composite 60-day forecast using top-5 cycles
+    # Composite 60-day forecast using top-5 cycles anchored exactly to current closing price
     forecast_days = 60
     forecast = []
     top5 = top_indices[:5]
+    
+    # Calculate harmonic baseline at t = n (Day 0) to ensure Day 0 equals current_close exactly
+    h0 = 0.0
+    for idx in top5:
+        if freqs[idx] > 0:
+            amp = np.abs(fft_result[idx]) / (n / 2)
+            phi = np.angle(fft_result[idx])
+            h0 += amp * np.cos(2 * math.pi * freqs[idx] * n + phi)
+
     for fd in range(forecast_days):
-        composite = trend_line[-1] + slope * fd
+        # Forward harmonic deviation relative to Day 0
+        h_t = 0.0
         for idx in top5:
             if freqs[idx] > 0:
                 amp = np.abs(fft_result[idx]) / (n / 2)
                 phi = np.angle(fft_result[idx])
-                composite += amp * np.cos(2 * math.pi * freqs[idx] * (n + fd) + phi)
+                h_t += amp * np.cos(2 * math.pi * freqs[idx] * (n + fd) + phi)
+        
+        # Exact price forecast anchored to current_close with local trend drift + harmonic oscillation
+        composite = current_close + (local_slope * fd) + (h_t - h0)
         forecast.append(round(float(composite), 2))
 
     # Truncated reconstruction using only top_n components actually reported

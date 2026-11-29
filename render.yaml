@@ -1,0 +1,23 @@
+# Render Blueprint — 1-Click Zero-Card Free Web Service Deployment
+# Connect your GitHub repo on https://dashboard.render.com -> New -> Blueprint
+services:
+  - type: web
+    name: vprofitables-v2-hyper
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./deploy/render/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v2/platform/health
+    autoDeploy: true
+    envVars:
+      - key: TZ
+        value: Asia/Kolkata
+      - key: HF_DATASET_REPO
+        value: kaurachirag/vprofitables-lakehouse
+      - key: HF_TOKEN
+        sync: false
+      - key: HF_SYNC_SECRET
+        generateValue: true
+      - key: V2_ACCESS_PASSWORD
+        sync: false

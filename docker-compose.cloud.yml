@@ -1,0 +1,151 @@
+# ============================================================================
+# VPROFITABLES V2-HYPER — 24x7 Always-Free Cloud Production Stack (Path B)
+# ============================================================================
+# Target: Oracle Cloud Always Free ARM64 (4 vCPU / 24 GB RAM / 200 GB NVMe)
+# Usage:
+#   docker compose -f docker-compose.cloud.yml --env-file .env.cloud up -d --build
+# With Cloudflare Zero Trust Tunnel (recommended for HTTPS from any device):
+#   docker compose -f docker-compose.cloud.yml --env-file .env.cloud --profile tunnel up -d --build
+# ============================================================================
+
+name: vprofitables-v2-hyper
+
+services:
+  valkey:
+    image: valkey/valkey:7.2-alpine
+    container_name: vprofitables-valkey
+    command: valkey-server --maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no
+    mem_limit: 640m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - vhyper-net
+
+  nats:
+    image: nats:2.10-alpine
+    container_name: vprofitables-nats
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    volumes:
+      - nats_data:/data
+    mem_limit: 128m
+    restart: unless-stopped
+    networks:
+      - vhyper-net
+
+  legacy-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend
+    container_name: vprofitables-legacy-5051
+    command: ["python", "-X", "utf8", "app.py"]
+    environment:
+      - TZ=Asia/Kolkata
+      - GANN_PORT=5051
+      - GANN_HOST=0.0.0.0
+      - PYTHONIOENCODING=utf-8
+      - V2_CLOUD_MODE=1
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.cloud
+        required: false
+    volumes:
+      - ./market_data_v2.db:/app/market_data_v2.db
+      - ./data_lake:/app/data_lake
+      - ./logs:/app/logs
+    mem_limit: 4g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5051/"]
+      interval: 25s
+      timeout: 5s
+      start_period: 35s
+      retries: 5
+    networks:
+      - vhyper-net
+
+  vhyper-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend
+    container_name: vprofitables-vhyper-5050
+    command: ["uvicorn", "api_v2.main:app", "--host", "0.0.0.0", "--port", "5050", "--workers", "1", "--log-level", "info"]
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONIOENCODING=utf-8
+      - V2_REDIS_URL=redis://valkey:6379/0
+      - V2_NATS_URL=nats://nats:4222
+      - V2_LEGACY_URL=http://legacy-api:5051
+      - V2_GATEWAY_URL=http://vhyper-api:5050
+      - V2_CLOUD_MODE=1
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.cloud
+        required: false
+    volumes:
+      - ./market_data_v2.db:/app/market_data_v2.db
+      - ./data_lake:/app/data_lake
+      - ./logs:/app/logs
+    depends_on:
+      valkey:
+        condition: service_healthy
+      nats:
+        condition: service_started
+      legacy-api:
+        condition: service_started
+    mem_limit: 6g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5050/api/v2/platform/health"]
+      interval: 20s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+    networks:
+      - vhyper-net
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    container_name: vprofitables-edge-web
+    ports:
+      # Bound to localhost ONLY so public internet traffic must pass through Cloudflare Zero Trust Tunnel
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      vhyper-api:
+        condition: service_healthy
+    mem_limit: 256m
+    restart: unless-stopped
+    networks:
+      - vhyper-net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: vprofitables-cloudflared
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      web:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: unless-stopped
+    networks:
+      - vhyper-net
+
+volumes:
+  nats_data:
+
+networks:
+  vhyper-net:
+    driver: bridge

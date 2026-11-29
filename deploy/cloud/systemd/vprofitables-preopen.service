@@ -1,0 +1,11 @@
+[Unit]
+Description=Vprofitables V2-Hyper 08:45 IST Pre-Open Ingestion (News, US Overnight Macro, Flows, Lakehouse, V-Tensor)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1200
+ExecStart=/usr/bin/docker exec vprofitables-vhyper-5050 python -X utf8 update_all.py --preopen
+StandardOutput=journal
+StandardError=journal

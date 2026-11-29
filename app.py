@@ -39,7 +39,7 @@ def _load_env():
                     k = k.strip()
                     v = v.strip().strip('"').strip("'")
                     if k:
-                        os.environ[k] = v
+                        os.environ.setdefault(k, v)
 _load_env()
 
 # Initialize Global Observability & Crash Tracking
@@ -559,7 +559,7 @@ def _get_overview_data(section: str = "all") -> dict:
     section = (section or "all").strip().lower()
     from core.data_versions import get_data_version
     cache_key = f"overview_data:{section}:{get_data_version('daily_prices')}"
-    cached_res = _ram_cache_get(cache_key, ttl_seconds=3600.0)
+    cached_res = _ram_cache_get(cache_key, ttl_seconds=120.0)
     if cached_res is not None:
         return cached_res
     import json
@@ -809,7 +809,11 @@ def _get_overview_data(section: str = "all") -> dict:
             all_losers = [None] * sum(1 for change in valid_equity_changes if change < 0)
 
         # 6. Real Indices with Multi-Timeframe Series (1D, 1W, 1M, 1Y, ALL)
-        index_symbols = ["NIFTY50", "BANKNIFTY", "NIFTYIT", "NIFTYPHARMA", "NIFTYAUTO"]
+        index_symbols = [
+            "NIFTY50", "BANKNIFTY", "NIFTYIT", "NIFTYPHARMA", "NIFTYAUTO",
+            "NIFTYMETAL", "NIFTYENERGY", "NIFTYFMCG", "NIFTYREALTY", "NIFTYINFRA",
+            "NIFTYMIDCAP50", "INDIAVIX"
+        ]
         indices_data = []
         for sym in index_symbols:
             idx_row = conn.execute("""
@@ -834,7 +838,7 @@ def _get_overview_data(section: str = "all") -> dict:
                     prev_close = all_history[-2]["c"]
                 
                 chg = close_p - prev_close
-                chg_pct_calc = (chg / prev_close * 100) if prev_close else 0.0
+                chg_pct_calc = (chg / prev_close * 100) if prev_close else (float(chg_pct or 0.0))
                 
                 # Use observed intraday candles only; never synthesize a market path.
                 intraday_rows = conn.execute("""
@@ -852,8 +856,12 @@ def _get_overview_data(section: str = "all") -> dict:
                     "ALL": all_history
                 }
 
+                inst_row = conn.execute("SELECT name, sector, exchange FROM instruments WHERE symbol=?", (sym,)).fetchone()
                 indices_data.append({
                     "symbol": sym,
+                    "name": inst_row[0] if inst_row else sym,
+                    "sector": inst_row[1] if inst_row else "Index",
+                    "exchange": inst_row[2] if inst_row else "NSE",
                     "ltp": round(close_p, 2),
                     "chg": round(chg, 2),
                     "chgPct": round(chg_pct_calc, 2),
@@ -917,18 +925,14 @@ def _get_overview_data(section: str = "all") -> dict:
             WITH held_news AS (
                 SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url, 1 as sort_prio
                 FROM news_sentiment
-                WHERE symbol IN ('AFFLE', 'APOLLOHOSP', 'BRIGADE', 'CEMPRO', 'KAJARIACER', 'TECHM', 'VTL')
-                ORDER BY published_at DESC LIMIT 15
+                WHERE symbol IN (SELECT DISTINCT symbol FROM positions)
+                   OR symbol IN ('AFFLE', 'APOLLOHOSP', 'BRIGADE', 'CEMPRO', 'KAJARIACER', 'TECHM', 'VTL')
+                ORDER BY published_at DESC LIMIT 20
             ),
             market_news AS (
                 SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url, 2 as sort_prio
                 FROM news_sentiment
-                WHERE (
-                    title LIKE '%Profit%' OR title LIKE '%PAT%' OR title LIKE '%Capex%' 
-                    OR title LIKE '%Order%' OR title LIKE '%Revenue%' OR title LIKE '%Acquisition%'
-                    OR title LIKE '%Dividend%' OR title LIKE '%Buyback%' OR title LIKE '%Target%'
-                )
-                ORDER BY published_at DESC LIMIT 35
+                ORDER BY published_at DESC LIMIT 40
             )
             SELECT symbol, title, snippet, source, published_at, raw_score, label, fetched_at, url
             FROM (
@@ -1037,21 +1041,21 @@ def _get_overview_data(section: str = "all") -> dict:
             _ram_cache_set(cache_key, res)
             return res
 
-        # 9. Screeners & Pattern Signals via active scan
-        active_symbols = ["NIFTY50", "BANKNIFTY", "NIFTYIT", "NIFTYPHARMA", "NIFTYAUTO"]
-        equity_symbols = [r[0] for r in conn.execute("""
-            SELECT p.symbol
+        # 9. Screeners & Pattern Signals via active scan (Equities Only, strictly verified with names & database metrics)
+        equity_symbols_rows = conn.execute("""
+            SELECT p.symbol, i.name
             FROM daily_prices p
+            JOIN instruments i ON p.symbol = i.symbol
             WHERE p.trade_date=? AND p.close>0 AND p.volume IS NOT NULL
+              AND i.instrument_type = 'EQUITY'
               AND p.symbol NOT LIKE '%NIFTY%' AND p.symbol NOT LIKE '^%'
               AND p.symbol NOT IN ('INDIAVIX','GOLD','SILVER','COPPER','CRUDEOIL','NATURALGAS','TEST_SYM')
-            ORDER BY p.volume DESC, p.symbol LIMIT 40
-        """, (max_dt,)).fetchall()]
-        symbols_to_scan = active_symbols + equity_symbols
+            ORDER BY p.volume DESC, p.symbol LIMIT 60
+        """, (max_dt,)).fetchall()
         
         from core.pattern_engine import detect as detect_patterns
         
-        for sym in symbols_to_scan:
+        for sym, name in equity_symbols_rows:
             rows_p = conn.execute("""
                 SELECT close, high, low, volume, change_pct 
                 FROM daily_prices 
@@ -1071,14 +1075,14 @@ def _get_overview_data(section: str = "all") -> dict:
             chgPct = rows_p[0][4] or 0.0
             chg = (ltp * chgPct) / (100 + chgPct) if chgPct else 0.0
             
-            item = {"symbol": sym, "name": "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2)}
+            item = {"symbol": sym, "name": name or "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2)}
             
             # Technical Screeners
             rsi = calculate_rsi(closes)
-            if rsi > 55 or rsi < 42:
+            if rsi > 52 or rsi < 45:
                 rsi_item = dict(item)
                 rsi_item["rsi_val"] = round(rsi, 1)
-                rsi_item["rsi_badge"] = "Bullish Momentum" if rsi >= 50 else "Oversold Rebound"
+                rsi_item["rsi_badge"] = "Overbought Momentum" if rsi >= 70 else ("Bullish Momentum" if rsi >= 50 else ("Oversold Zone" if rsi <= 30 else "Neutral / Pullback"))
                 rsi_item["is_bullish"] = bool(rsi >= 50)
                 res["screeners"]["rsi"].append(rsi_item)
             macd_val = calculate_macd(closes)
@@ -1086,25 +1090,34 @@ def _get_overview_data(section: str = "all") -> dict:
                 macd_item = dict(item)
                 macd_item["macd_val"] = round(macd_val, 2)
                 macd_item["macd_hist"] = round(macd_val, 2)
+                macd_item["badge"] = "Golden Cross" if macd_val > 0 else "Bearish Divergence"
                 res["screeners"]["macd"].append(macd_item)
             if len(closes) >= 20:
                 sma20 = sum(closes[-20:]) / 20.0
                 sma_item = dict(item)
                 sma_item["sma20"] = round(sma20, 2)
+                sma_item["diff_pct"] = round(((ltp - sma20) / sma20) * 100, 2)
+                sma_item["status"] = "Above 20-SMA" if ltp >= sma20 else "Below 20-SMA"
                 res["screeners"]["sma"].append(sma_item)
                 ema20 = calculate_ema(closes, 20)
                 ema_item = dict(item)
                 ema_item["ema20"] = round(ema20, 2)
+                ema_item["diff_pct"] = round(((ltp - ema20) / ema20) * 100, 2)
+                ema_item["status"] = "Above 20-EMA" if ltp >= ema20 else "Below 20-EMA"
                 res["screeners"]["ema"].append(ema_item)
             if len(rows_p) >= 2:
                 prev_high = rows_p[1][1] or rows_p[1][0]
                 prev_low = rows_p[1][2] or rows_p[1][0]
                 prev_close = rows_p[1][0]
                 pp = (prev_high + prev_low + prev_close) / 3.0
-                if ltp > pp:
-                    piv_item = dict(item)
-                    piv_item["pivot"] = round(pp, 2)
-                    res["screeners"]["pivot"].append(piv_item)
+                r1 = (2 * pp) - prev_low
+                s1 = (2 * pp) - prev_high
+                piv_item = dict(item)
+                piv_item["pivot"] = round(pp, 2)
+                piv_item["r1"] = round(r1, 2)
+                piv_item["s1"] = round(s1, 2)
+                piv_item["status"] = "Above Pivot" if ltp >= pp else "Below Pivot"
+                res["screeners"]["pivot"].append(piv_item)
                     
             # Pattern engine signals
             try:
@@ -1114,39 +1127,89 @@ def _get_overview_data(section: str = "all") -> dict:
                     if "BEAR" in pat_res.pattern or pat_res.pattern == "UTAD":
                         signal_type = "Bearish"
                     res["signals"]["patterns"].append({
-                        "symbol": sym, "name": "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2),
+                        "symbol": sym, "name": name or "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2),
                         "signal": signal_type, "pattern": pat_res.pattern, "tf": "1d",
                         "desc": f"Classic {pat_res.pattern} pattern detected with breakout confirmation."
                     })
                 if pat_res.inst_absorption:
                     res["signals"]["priceaction"].append({
-                        "symbol": sym, "name": "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2),
+                        "symbol": sym, "name": name or "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2),
                         "signal": "Bullish", "pattern": "Inst. Absorption", "tf": "1d",
                         "desc": "Heavy buy absorption detected at support wicks."
                     })
                 elif pat_res.volume_exhaustion:
                     res["signals"]["priceaction"].append({
-                        "symbol": sym, "name": "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2),
+                        "symbol": sym, "name": name or "Equity", "ltp": round(ltp, 2), "chg": round(chg, 2), "chgPct": round(chgPct, 2),
                         "signal": "Bullish", "pattern": "Volume Exhaustion", "tf": "1d",
                         "desc": "Seller volume exhaustion at key horizontal pivot."
                     })
             except Exception: pass
 
-        # 10. Volume Anomalies (Candlesticks)
-        arows = conn.execute("""
-            SELECT v.symbol, v.signal, v.candle_type, v.price_change_pct, p.close 
-            FROM volume_anomalies v 
-            LEFT JOIN daily_prices p ON v.symbol = p.symbol AND v.trade_date = p.trade_date 
-            WHERE v.trade_date = ? 
-            LIMIT 15
+        # Sort screeners by rank
+        res["screeners"]["rsi"].sort(key=lambda x: x["rsi_val"], reverse=True)
+        res["screeners"]["macd"].sort(key=lambda x: x["macd_val"], reverse=True)
+
+        # 10. Genuine Candlestick Formations (Strict Technical Analysis Logic on Actual Daily OHLC)
+        candle_candidates = conn.execute("""
+            SELECT p.symbol, i.name, p.open, p.high, p.low, p.close, p.change_pct, p.volume
+            FROM daily_prices p
+            JOIN instruments i ON p.symbol = i.symbol
+            WHERE p.trade_date = ? 
+              AND i.instrument_type = 'EQUITY'
+              AND p.symbol NOT LIKE '%NIFTY%' AND p.symbol NOT LIKE '^%'
+              AND p.symbol NOT IN ('INDIAVIX', 'GOLD', 'SILVER', 'COPPER', 'CRUDEOIL', 'NATURALGAS', 'TEST_SYM')
+              AND p.close > 0 AND p.open > 0
+            ORDER BY p.volume DESC
+            LIMIT 500
         """, (max_dt,)).fetchall()
-        for sym, sig, can, pct, ltp in arows:
-            if pct is None: pct = 0.0
-            res["signals"]["candles"].append({
-                "symbol": sym, "name": "Equity", "ltp": ltp or 0.0, "chg": round((ltp or 0.0)*pct/100,2), "chgPct": round(pct, 2),
-                "signal": "Bullish" if pct >= 0 else "Bearish", "pattern": can or "Volume Anomaly", "tf": "1d",
-                "desc": f"Volume spike anomaly with {can or 'candle'} setup."
-            })
+
+        hammers_found = []
+        stars_found = []
+        dojis_found = []
+        engulfing_found = []
+
+        for sym, cname, op, hi, lo, cl, pct, vol in candle_candidates:
+            rng = hi - lo
+            if rng <= 0 or op <= 0 or cl <= 0:
+                continue
+            body = abs(cl - op)
+            upper_wick = hi - max(cl, op)
+            lower_wick = min(cl, op) - lo
+            is_bull = cl >= op
+            
+            # 1. Genuine Hammer: Lower shadow >= 2x body, upper shadow <= 0.3x body, body in top 35% of range
+            if lower_wick >= 2.0 * body and upper_wick <= 0.35 * body and (body / rng) <= 0.35 and lower_wick > 0:
+                rejection_ratio = round(lower_wick / max(body, 0.01), 1)
+                hammers_found.append({
+                    "symbol": sym, "name": cname or "Equity", "ltp": round(cl, 2), "chg": round(cl * (pct or 0.0) / 100, 2), "chgPct": round(pct or 0.0, 2),
+                    "signal": "Bullish", "pattern": "HAMMER", "tf": "1d", "candleType": "hammer",
+                    "desc": f"Classic Hammer: buyers absorbed selling pressure with {rejection_ratio}x lower shadow rejection off intraday low ₹{lo:.2f}."
+                })
+            # 2. Genuine Shooting Star: Upper shadow >= 2x body, lower shadow <= 0.35x body, body in lower 35% of range
+            elif upper_wick >= 2.0 * body and lower_wick <= 0.35 * body and (body / rng) <= 0.35 and upper_wick > 0:
+                rejection_ratio = round(upper_wick / max(body, 0.01), 1)
+                stars_found.append({
+                    "symbol": sym, "name": cname or "Equity", "ltp": round(cl, 2), "chg": round(cl * (pct or 0.0) / 100, 2), "chgPct": round(pct or 0.0, 2),
+                    "signal": "Bearish", "pattern": "SHOOTING_STAR", "tf": "1d", "candleType": "shooting_star",
+                    "desc": f"Shooting Star rejection: intraday rally to ₹{hi:.2f} faced aggressive supply overhead with {rejection_ratio}x upper wick."
+                })
+            # 3. Genuine Doji: Body <= 6% of candle range (virtually open == close)
+            elif (body / rng) <= 0.06:
+                dojis_found.append({
+                    "symbol": sym, "name": cname or "Equity", "ltp": round(cl, 2), "chg": round(cl * (pct or 0.0) / 100, 2), "chgPct": round(pct or 0.0, 2),
+                    "signal": "Neutral Pivot", "pattern": "DOJI", "tf": "1d", "candleType": "doji",
+                    "desc": f"Neutral Doji: Open ₹{op:.2f} and Close ₹{cl:.2f} balanced at equilibrium; volatility compression preceding expansion."
+                })
+            # 4. Large Expansion Bodies
+            elif (body / rng) >= 0.70:
+                engulfing_found.append({
+                    "symbol": sym, "name": cname or "Equity", "ltp": round(cl, 2), "chg": round(cl * (pct or 0.0) / 100, 2), "chgPct": round(pct or 0.0, 2),
+                    "signal": "Bullish" if is_bull else "Bearish", "pattern": "BULL_BODY" if is_bull else "BEAR_BODY", "tf": "1d", "candleType": "bull_body" if is_bull else "bear_body",
+                    "desc": f"Decisive wide-range {'Bullish expansion' if is_bull else 'Bearish distribution'} bar dominating {round((body/rng)*100)}% of daily range."
+                })
+
+        # Assemble prioritized, mathematically genuine candlestick signals
+        res["signals"]["candles"] = (hammers_found[:5] + stars_found[:5] + dojis_found[:5] + engulfing_found[:5])
             
         # 11. Research Recommendations (Multi-Horizon: Intraday, Swing, Short, Long)
         frows = conn.execute("""
@@ -1628,6 +1691,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ms = (_t.time() - _t0)*1000
             tag = "SLOW" if ms>2000 else ("OK  " if ms<500 else "WAIT")
             print(f"  [{tag}] /api/{ep}{lbl}  {ms:.0f}ms", flush=True)
+            # Special case: raw pdf binary response
+            if isinstance(result, dict) and "_pdf_bytes" in result:
+                raw   = result["_pdf_bytes"]
+                fname = result.get("_filename", "Institutional_Dossier.pdf")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             # Special case: raw xlsx binary response
             if isinstance(result, dict) and "_xlsx_bytes" in result:
                 raw   = result["_xlsx_bytes"]
@@ -1708,13 +1784,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # Public endpoints that DO NOT require authentication
         public_endpoints = {
             "all_symbols", "ticker", "auth/signup", "auth/login", "auth/google", "config", "favicon.ico", "favicon.svg",
-            "overview_data", "overview_pocket", "derivatives_chain", "dashboard_home_data", "dashboard_opportunities", "symbol_search", "dashboard", "scanner", "analyze", "natal", "sq9", "cycles",
+            "overview_data", "overview_pocket", "derivatives_chain", "derivatives_symbols", "dashboard_home_data", "dashboard_opportunities", "symbol_search", "dashboard", "scanner", "analyze", "natal", "sq9", "cycles",
             "nakshatra_today", "gann_track_record", "fundamentals", "screener", "history_status",
             "check_atl", "advisor", "advisor_plan", "instruments_full",
             "portfolio_get", "portfolio", "watchlist_get", "alert_get", "portfolio_ai_insights", "recommendations",
             "risk_settings", "risk_settings_get", "risk_settings_save", "portfolio_add", "portfolio_close",
             "portfolio_modify", "portfolio_delete", "portfolio_partial_exit", "capital_topup",
-            "price", "price_history", "instrument_info", "pivots_for_symbol", "quant", "ml_status", "intraday_reversals",
+            "price", "price_history", "chart_events", "market_movers", "instrument_info", "pivots_for_symbol", "quant", "ml_status", "intraday_reversals",
             "trend_pullbacks", "intraday_vwap_pullbacks",
             "strategies/intraday", "strategies/swing", "strategies/short_term", "strategies/long_term",
             "features/locks",
@@ -2433,6 +2509,154 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 conn.close()
 
+        # ── sector_relay (Real-time Dynamic Sector Cycle Relay Race) ───
+        if ep == "sector_relay":
+            from core.quant_engine import get_price_series, fourier_cycle_analysis
+            SECTOR_CONFIG = [
+                {"sector": "Metals & Mining", "index": "NIFTYMETAL", "prime": "TATASTEEL", "prime_name": "Tata Steel"},
+                {"sector": "Infra & Capital Goods", "index": "NIFTYINFRA", "prime": "LT", "prime_name": "Larsen & Toubro"},
+                {"sector": "Banking & NBFCs", "index": "BANKNIFTY", "prime": "HDFCBANK", "prime_name": "HDFC Bank"},
+                {"sector": "IT & Software", "index": "NIFTYIT", "prime": "TCS", "prime_name": "Tata Consultancy Services"},
+                {"sector": "Automobiles", "index": "NIFTYAUTO", "prime": "MARUTI", "prime_name": "Maruti Suzuki"},
+                {"sector": "Healthcare & Pharma", "index": "NIFTYPHARMA", "prime": "SUNPHARMA", "prime_name": "Sun Pharma"},
+                {"sector": "Energy & Oil", "index": "NIFTYENERGY", "prime": "RELIANCE", "prime_name": "Reliance Industries"},
+                {"sector": "FMCG & Consumption", "index": "NIFTYFMCG", "prime": "ITC", "prime_name": "ITC Ltd"},
+            ]
+            relay_items = []
+            for item in SECTOR_CONFIG:
+                s = get_price_series(item["index"], item["index"])
+                if not s:
+                    s = get_price_series(item["prime"], item["prime"])
+                if s and len(s.get("closes", [])) >= 60:
+                    f = fourier_cycle_analysis(s["closes"], top_n=1)
+                    dom = f.get("dominant_cycles", [{}])[0]
+                    deg = float(dom.get("phase_deg", 0.0))
+                    d_peak = int(dom.get("days_to_next_peak", 10))
+                    d_trough = int(dom.get("days_to_next_trough", 10))
+                    period = float(dom.get("period_days", 60.0))
+                    
+                    # Harmonic Phase Quadrant Classification:
+                    # Quadrant 1 (270° - 45°): Trough Accumulation (Smart money accumulation / bottom)
+                    # Quadrant 2 (45° - 135°): Early Expansion (Markup phase / momentum impulse)
+                    # Quadrant 3 (135° - 225°): Mid-Cycle Ascent (Trend continuation / trailing stops)
+                    # Quadrant 4 (225° - 270°): Crest Exhaustion (Overbought / profit harvesting)
+                    if deg >= 270 or deg < 45:
+                        phase = "Trough Accumulation"
+                        action = "Inflow Active · Buy Dips"
+                        stage_order = 1
+                        countdown = f"+{d_trough}d to Floor" if d_trough < d_peak else f"+{d_peak}d to Crest"
+                        color_theme = "emerald"
+                        directive = "Prime institutional dip buying active. Capital entering sector."
+                    elif 45 <= deg < 135:
+                        phase = "Early Expansion"
+                        action = "Momentum Building · Add Winners"
+                        stage_order = 2
+                        countdown = f"+{d_peak}d to Peak"
+                        color_theme = "cyan"
+                        directive = "Markup stage initiated. Breakouts yielding highest risk-reward."
+                    elif 135 <= deg < 225:
+                        phase = "Mid-Cycle Ascent"
+                        action = "Trend Intact · Trail Stops"
+                        stage_order = 3
+                        countdown = f"+{d_peak}d to Peak"
+                        color_theme = "blue"
+                        directive = "Harmonic trend well established. Hold runners; tighten trailing stops."
+                    else:
+                        phase = "Crest Exhaustion"
+                        action = "Harvest Profit · Take Gains"
+                        stage_order = 4
+                        countdown = f"+{d_trough}d to Floor"
+                        color_theme = "amber"
+                        directive = "Cycle peak reached. Rotate capital out of here into Stage 1 sectors."
+
+                    relay_items.append({
+                        "sector": item["sector"],
+                        "index_symbol": item["index"],
+                        "prime": item["prime"],
+                        "prime_name": item["prime_name"],
+                        "period_days": round(period, 1),
+                        "phase_deg": round(deg, 1),
+                        "days_to_peak": d_peak,
+                        "days_to_trough": d_trough,
+                        "phase": phase,
+                        "action": action,
+                        "stage_order": stage_order,
+                        "countdown": countdown,
+                        "color": color_theme,
+                        "directive": directive
+                    })
+            
+            # Sort chronologically by harmonic stage order (1: Floor Inflow -> 2: Expansion -> 3: Ascent -> 4: Crest Harvest)
+            relay_items.sort(key=lambda x: (x["stage_order"], x["days_to_peak"]))
+            return {"ok": True, "sectors": relay_items, "timestamp": datetime.utcnow().isoformat()}
+
+        # ── smart_deals_radar (Institutional Smart Money Flow Radar) ──
+        if ep == "smart_deals_radar":
+            import sqlite3
+            conn = sqlite3.connect("market_data_v2.db")
+            conn.row_factory = sqlite3.Row
+            sym = str(p.get("symbol", "")).upper().strip()
+            limit = int(p.get("limit", 20))
+            
+            try:
+                # 1. Fetch aggregated smart money profile if symbol provided
+                profile = None
+                if sym:
+                    prof_row = conn.execute("""
+                        SELECT * FROM institutional_smart_deals
+                        WHERE symbol = ?
+                        ORDER BY deal_date DESC LIMIT 1
+                    """, (sym,)).fetchone()
+                    if prof_row:
+                        profile = dict(prof_row)
+
+                # 2. Fetch recent high-conviction institutional deals
+                query = """
+                    SELECT b.id, b.symbol, b.deal_date, b.client_name, b.deal_type, 
+                           b.quantity, b.price, b.deal_value_cr, b.entity_tier, b.is_mirror_trade
+                    FROM bulk_block_deals b
+                    WHERE (b.is_mirror_trade IS NULL OR b.is_mirror_trade = 0)
+                """
+                q_params = []
+                if sym:
+                    query += " AND b.symbol = ?"
+                    q_params.append(sym)
+                
+                query += " ORDER BY b.deal_date DESC, b.deal_value_cr DESC LIMIT ?"
+                q_params.append(limit)
+                
+                rows = conn.execute(query, tuple(q_params)).fetchall()
+                deals_list = [dict(r) for r in rows]
+
+                # 3. Market-wide Institutional Net Flow summary (last 7 days)
+                flow_summary = conn.execute("""
+                    SELECT 
+                        SUM(CASE WHEN deal_type = 'BUY' THEN deal_value_cr ELSE 0 END) as total_buy_cr,
+                        SUM(CASE WHEN deal_type = 'SELL' THEN deal_value_cr ELSE 0 END) as total_sell_cr,
+                        COUNT(DISTINCT symbol) as active_symbols
+                    FROM bulk_block_deals
+                    WHERE deal_date >= date('now', '-7 days')
+                      AND (is_mirror_trade IS NULL OR is_mirror_trade = 0)
+                """).fetchone()
+
+                net_flow_cr = round(float(flow_summary["total_buy_cr"] or 0.0) - float(flow_summary["total_sell_cr"] or 0.0), 2)
+
+                return {
+                    "ok": True,
+                    "symbol": sym or "ALL",
+                    "profile": profile,
+                    "deals": deals_list,
+                    "summary_7d": {
+                        "total_buy_cr": round(float(flow_summary["total_buy_cr"] or 0.0), 2),
+                        "total_sell_cr": round(float(flow_summary["total_sell_cr"] or 0.0), 2),
+                        "net_flow_cr": net_flow_cr,
+                        "sentiment": "NET_ACCUMULATION" if net_flow_cr > 0 else "NET_DISTRIBUTION" if net_flow_cr < 0 else "NEUTRAL",
+                        "active_symbols": flow_summary["active_symbols"] or 0
+                    }
+                }
+            finally:
+                conn.close()
+
         # ── features/locks ──────────────────────────────────────────────
         if ep == "features/locks":
             from core.personalization_db import get_db_connection
@@ -2654,11 +2878,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not _max:
                     _conn_t.close()
                     return {"prices": [], "date": None}
-                # Fetch up to 60 symbols to keep ticker fast and relevant
-                _rows = _conn_t.execute("SELECT symbol, close, change_pct FROM daily_prices WHERE trade_date=? AND close IS NOT NULL LIMIT 60", (_max,)).fetchall()
+                # Fetch all 501 liquid EQUITY symbols with their latest close and change_pct
+                _rows = _conn_t.execute("""
+                    SELECT i.symbol, i.name, coalesce(d.close, 0), coalesce(d.change_pct, 0)
+                    FROM instruments i
+                    LEFT JOIN daily_prices d ON i.symbol = d.symbol AND d.trade_date = (
+                        SELECT MAX(trade_date) FROM daily_prices WHERE symbol = i.symbol
+                    )
+                    WHERE i.instrument_type = 'EQUITY'
+                    ORDER BY i.symbol ASC
+                """).fetchall()
                 _conn_t.close()
-                prices = [{"sym": r[0], "price": float(r[1]), "chg": float(r[2] or 0.0)} for r in _rows]
-                res_tk = {"prices": prices, "date": _max}
+                prices = [{
+                    "sym": r[0],
+                    "name": r[1] or r[0],
+                    "price": float(r[2]),
+                    "chg": float(r[3] or 0.0)
+                } for r in _rows]
+                res_tk = {"prices": prices, "date": _max, "count": len(prices)}
                 _ram_cache_set("ticker", res_tk)
                 return res_tk
             except Exception as e:
@@ -3483,6 +3720,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 pocket_conn.close()
 
+        if ep == "derivatives_symbols":
+            cached_syms = _ram_cache_get("derivatives_symbols", ttl_seconds=300.0)
+            if cached_syms is not None:
+                return cached_syms
+            sym_conn = _db()
+            try:
+                rows = sym_conn.execute("""
+                    SELECT o.symbol, COALESCE(i.name, o.symbol) as name, COALESCE(i.sector, 'F&O') as sector,
+                           CASE WHEN o.symbol IN ('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50') THEN 'INDEX' ELSE 'EQUITY' END as kind
+                    FROM (SELECT DISTINCT symbol FROM option_chain_data WHERE expiry_date IS NOT NULL AND expiry_date != '') o
+                    LEFT JOIN instruments i ON o.symbol = i.symbol
+                    ORDER BY kind DESC, o.symbol ASC
+                """).fetchall()
+                symbols = [{"symbol": r[0], "name": r[1], "sector": r[2], "kind": r[3]} for r in rows]
+                result = {"symbols": symbols, "total": len(symbols)}
+                _ram_cache_set("derivatives_symbols", result)
+                return result
+            finally:
+                sym_conn.close()
+
         if ep == "derivatives_chain":
             symbol = str((p or {}).get("symbol", "")).strip().upper()
             if not symbol or len(symbol) > 30:
@@ -3508,9 +3765,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       AND expiry_date IS NOT NULL AND expiry_date != ''
                     ORDER BY expiry_date
                 """, (*symbols, trade_date)).fetchall()]
-                # Default to an expiry that had data in the newest captured session.
-                # Prefer the nearest unexpired contract; if the feed only has stale
-                # records, expose those records rather than returning an empty panel.
                 expiries = [value for value in available_expiries if value >= trade_date] or available_expiries
                 if not expiries:
                     return {"rows": [], "expiries": [], "sessions": [], "message": "No contracts with a recorded expiry are available."}
@@ -3541,9 +3795,89 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 mapped = [{"strike":r[0],"call_oi":r[1],"call_change_oi":r[2],"call_volume":r[3],"call_iv":r[4],"call_ltp":r[5],"put_oi":r[6],"put_change_oi":r[7],"put_volume":r[8],"put_iv":r[9],"put_ltp":r[10]} for r in rows]
                 call_oi=sum(int(r[1] or 0) for r in rows); put_oi=sum(int(r[6] or 0) for r in rows)
                 call_change=sum(int(r[2] or 0) for r in rows); put_change=sum(int(r[7] or 0) for r in rows)
-                summary={"call_oi":call_oi,"put_oi":put_oi,"call_change_oi":call_change,"put_change_oi":put_change,"pcr":round(put_oi/call_oi,2) if call_oi>0 else None,"contract_count":len(rows)}
-                fetched=next((r[11] for r in rows if r[11]),None)
-                return {"symbol":symbol,"expiry":expiry,"expiries":expiries,"session":session,"sessions":sessions,"trade_date":trade_date,"fetched_at":fetched,"source":"option_chain_data","summary":summary,"rows":mapped}
+                
+                # Fetch spot price from daily_prices
+                spot_price_row = chain_conn.execute(f"SELECT close FROM daily_prices WHERE symbol IN ({placeholders}) ORDER BY trade_date DESC LIMIT 1", symbols).fetchone()
+                spot_price = float(spot_price_row[0]) if spot_price_row and spot_price_row[0] is not None else None
+                
+                # Dynamic Max Pain calculation
+                strikes = [r[0] for r in rows if r[0] is not None]
+                min_loss = float('inf')
+                max_pain = None
+                max_call_oi = -1
+                max_call_strike = None
+                max_put_oi = -1
+                max_put_strike = None
+                
+                for test_strike in strikes:
+                    total_loss = 0.0
+                    for r in rows:
+                        s = r[0]
+                        c_oi = float(r[1] or 0)
+                        p_oi = float(r[6] or 0)
+                        total_loss += max(0.0, test_strike - s) * c_oi + max(0.0, s - test_strike) * p_oi
+                    if total_loss < min_loss:
+                        min_loss = total_loss
+                        max_pain = test_strike
+                        
+                for r in rows:
+                    c_oi = int(r[1] or 0)
+                    p_oi = int(r[6] or 0)
+                    if c_oi > max_call_oi:
+                        max_call_oi = c_oi
+                        max_call_strike = r[0]
+                    if p_oi > max_put_oi:
+                        max_put_oi = p_oi
+                        max_put_strike = r[0]
+
+                # Identify nearest ATM strike
+                atm_strike = None
+                if spot_price and strikes:
+                    atm_strike = min(strikes, key=lambda s: abs(s - spot_price))
+                elif strikes:
+                    atm_strike = strikes[len(strikes) // 2]
+                
+                pcr_val = round(put_oi/call_oi, 2) if call_oi > 0 else None
+                pcr_sentiment = "Neutral / Balanced"
+                if pcr_val is not None:
+                    if pcr_val >= 1.3:
+                        pcr_sentiment = "Extreme Bullish (Heavy Put Writing Floor)"
+                    elif pcr_val >= 1.05:
+                        pcr_sentiment = "Moderately Bullish (Put Buildup Dominates)"
+                    elif pcr_val <= 0.7:
+                        pcr_sentiment = "Extreme Bearish (Heavy Call Writing Wall)"
+                    elif pcr_val <= 0.95:
+                        pcr_sentiment = "Moderately Bearish (Call Pressure Intact)"
+
+                summary = {
+                    "call_oi": call_oi,
+                    "put_oi": put_oi,
+                    "call_change_oi": call_change,
+                    "put_change_oi": put_change,
+                    "pcr": pcr_val,
+                    "pcr_sentiment": pcr_sentiment,
+                    "max_pain": max_pain,
+                    "spot_price": spot_price,
+                    "atm_strike": atm_strike,
+                    "resistance_strike": max_call_strike,
+                    "resistance_oi": max_call_oi,
+                    "support_strike": max_put_strike,
+                    "support_oi": max_put_oi,
+                    "contract_count": len(rows)
+                }
+                fetched = next((r[11] for r in rows if r[11]), None)
+                return {
+                    "symbol": symbol,
+                    "expiry": expiry,
+                    "expiries": expiries,
+                    "session": session,
+                    "sessions": sessions,
+                    "trade_date": trade_date,
+                    "fetched_at": fetched,
+                    "source": "option_chain_data",
+                    "summary": summary,
+                    "rows": mapped
+                }
             finally:
                 chain_conn.close()
 
@@ -3626,7 +3960,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _row=_pc.execute("SELECT close FROM daily_prices WHERE symbol=? AND trade_date<=? AND close IS NOT NULL ORDER BY trade_date DESC LIMIT 1",(sym,req_date)).fetchone()
                     _pc.close(); price=float(_row[0]) if _row else (float(p.get("price") or 0) or inst.all_time_high*0.85)
                 except Exception: price=float(p.get("price") or 0) or inst.all_time_high*0.85
-            else: price=float(p.get("price") or 0) or inst.all_time_high*0.85
+            else:
+                # Prioritize real-time live price from Google Finance or cache
+                price = float(p.get("price") or 0)
+                if not price:
+                    try:
+                        live_obj = get_live_price_google(sym)
+                        if live_obj and live_obj.get("price"):
+                            price = float(live_obj["price"])
+                    except Exception:
+                        pass
+                if not price:
+                    try:
+                        _pcon = _db()
+                        _drow = _pcon.execute("SELECT close FROM daily_ohlcv WHERE symbol=? ORDER BY date DESC LIMIT 1", (sym,)).fetchone()
+                        if _drow and _drow[0] and float(_drow[0]) > 0:
+                            price = float(_drow[0])
+                        _pcon.close()
+                    except Exception:
+                        pass
+                if not price:
+                    price = float(getattr(inst, 'all_time_high', 100) or 100) * 0.85
             
             # Bypass cache if custom backtesting parameters are requested
             if not force and not backtest and sig_type == "fourier" and fwd_days == 10:
@@ -6750,18 +7104,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # ── price_history ─────────────────────────────────────────────
         if ep == "price_history":
             sym  = p.get("symbol","").upper()
-            days = int(p.get("days", 90))
+            days = int(p.get("days", 365))
+            interval = p.get("interval", "1D")
             if not sym: raise ValueError("symbol required")
             _c  = _db()
-            _rows = _c.execute("""
-                SELECT trade_date, close, volume, open, high, low FROM daily_prices
-                WHERE symbol=? AND close IS NOT NULL
-                ORDER BY trade_date DESC LIMIT ?
-            """, (sym, days)).fetchall()
+
+            if interval in ("15m", "5m"):
+                _rows = _c.execute("""
+                    SELECT candle_time, close, volume, open, high, low, vwap FROM intraday_prices
+                    WHERE symbol=? AND interval=?
+                    ORDER BY candle_time DESC LIMIT ?
+                """, (sym, interval, days * 25 if interval == "15m" else days * 75)).fetchall()
+                if not _rows:
+                    # Fallback to daily if intraday not populated for this symbol
+                    _rows = _c.execute("""
+                        SELECT trade_date, close, volume, open, high, low, NULL FROM daily_prices
+                        WHERE symbol=? AND close IS NOT NULL
+                        ORDER BY trade_date DESC LIMIT ?
+                    """, (sym, days)).fetchall()
+            else:
+                _rows = _c.execute("""
+                    SELECT trade_date, close, volume, open, high, low, NULL FROM daily_prices
+                    WHERE symbol=? AND close IS NOT NULL
+                    ORDER BY trade_date DESC LIMIT ?
+                """, (sym, days)).fetchall()
+
             _c.close()
             _rows = list(reversed(_rows))
             
-            # Compute 20-period moving average of volume for anomaly detection
+            # Format candles for Lightweight Charts & Technical Engines
+            candles = []
+            for r in _rows:
+                t_str = str(r[0])
+                time_val = t_str[:10] if len(t_str) == 10 else t_str
+                candles.append({
+                    "time": time_val,
+                    "open": round(float(r[3] or r[1]), 2),
+                    "high": round(float(r[4] or r[1]), 2),
+                    "low": round(float(r[5] or r[1]), 2),
+                    "close": round(float(r[1]), 2),
+                    "volume": float(r[2] or 0),
+                    "vwap": float(r[6]) if len(r) > 6 and r[6] is not None else None
+                })
+
             vols = [float(r[2] or 0) for r in _rows]
             vol_anomalies = []
             for idx in range(len(vols)):
@@ -6772,13 +7157,121 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             return {
                 "symbol": sym,
+                "interval": interval,
+                "candles": candles,
                 "dates":  [r[0] for r in _rows],
+                "opens":  [round(float(r[3] or r[1]), 2) for r in _rows],
+                "highs":  [round(float(r[4] or r[1]), 2) for r in _rows],
+                "lows":   [round(float(r[5] or r[1]), 2) for r in _rows],
                 "closes": [round(float(r[1]),2) for r in _rows],
                 "volumes": vols,
-                "vol_anomalies": vol_anomalies,
-                "highs":  [round(float(r[4] or r[1]), 2) for r in _rows],
-                "lows":   [round(float(r[5] or r[1]), 2) for r in _rows]
+                "vol_anomalies": vol_anomalies
             }
+
+        # ── chart_events (Earnings, Dividends, Splits, News timeline badges) ───
+        if ep == "chart_events":
+            sym = p.get("symbol", "").upper().strip()
+            if not sym: raise ValueError("symbol required")
+            _c = _db()
+            events = []
+            try:
+                # Corporate actions (Dividends, Splits, Bonus)
+                ca_rows = _c.execute("""
+                    SELECT ex_date, action_type, value FROM corporate_actions
+                    WHERE symbol=? ORDER BY ex_date ASC
+                """, (sym,)).fetchall()
+                for r in ca_rows:
+                    act = str(r[1]).upper()
+                    kind = 'D' if 'DIVIDEND' in act else ('S' if 'SPLIT' in act or 'BONUS' in act else 'C')
+                    val_str = f"₹{float(r[2]):.2f}" if r[2] is not None and kind == 'D' else (f"{r[2]}" if r[2] else "")
+                    events.append({
+                        "id": f"ca_{r[0]}_{kind}",
+                        "time": str(r[0]),
+                        "type": kind,
+                        "title": f"{act.capitalize()} {val_str}".strip(),
+                        "description": f"Ex-Date: {r[0]} | Value: {val_str or 'Declared'}",
+                        "color": '#26A69A' if kind == 'D' else ('#E040FB' if kind == 'S' else '#2962FF')
+                    })
+
+                # Earnings Calendar Events
+                ec_rows = _c.execute("""
+                    SELECT event_date, purpose FROM earnings_calendar
+                    WHERE symbol=? ORDER BY event_date ASC
+                """, (sym,)).fetchall()
+                for r in ec_rows:
+                    events.append({
+                        "id": f"ec_{r[0]}",
+                        "time": str(r[0]),
+                        "type": 'E',
+                        "title": "Quarterly Earnings Results",
+                        "description": str(r[1] or 'Financial Results Announcement'),
+                        "color": '#38BDF8'
+                    })
+
+                # High-impact news events
+                ns_rows = _c.execute("""
+                    SELECT DATE(published_at), title, source FROM news_sentiment
+                    WHERE symbol=? AND published_at IS NOT NULL
+                    ORDER BY published_at DESC LIMIT 15
+                """, (sym,)).fetchall()
+                for r in ns_rows:
+                    events.append({
+                        "id": f"ns_{r[0]}_{hash(r[1]) % 10000}",
+                        "time": str(r[0]),
+                        "type": 'N',
+                        "title": "Symbol Catalyst News",
+                        "description": f"{r[1]} ({r[2]})",
+                        "color": '#F59E0B'
+                    })
+            except Exception as _e_evt:
+                print(f"Error fetching chart events for {sym}: {_e_evt}")
+            finally:
+                _c.close()
+
+            # Sort chronological
+            events.sort(key=lambda x: str(x["time"]))
+            return {"symbol": sym, "events": events}
+
+        # ── market_movers (Real Gainers & Losers from daily_prices) ───────────
+        if ep == "market_movers":
+            _c = _db()
+            gainers, losers = [], []
+            try:
+                g_rows = _c.execute("""
+                    SELECT symbol, close, change_pct, volume FROM daily_prices 
+                    WHERE trade_date=(SELECT MAX(trade_date) FROM daily_prices) AND change_pct IS NOT NULL
+                    ORDER BY change_pct DESC LIMIT 15
+                """).fetchall()
+                for r in g_rows:
+                    inst = ALL_INSTRUMENTS.get(r[0])
+                    gainers.append({
+                        "symbol": r[0],
+                        "name": inst.name if inst else r[0],
+                        "price": round(float(r[1]), 2),
+                        "change_pct": round(float(r[2]), 2),
+                        "volume": int(r[3] or 0)
+                    })
+
+                l_rows = _c.execute("""
+                    SELECT symbol, close, change_pct, volume FROM daily_prices 
+                    WHERE trade_date=(SELECT MAX(trade_date) FROM daily_prices) AND change_pct IS NOT NULL
+                    ORDER BY change_pct ASC LIMIT 15
+                """).fetchall()
+                for r in l_rows:
+                    inst = ALL_INSTRUMENTS.get(r[0])
+                    losers.append({
+                        "symbol": r[0],
+                        "name": inst.name if inst else r[0],
+                        "price": round(float(r[1]), 2),
+                        "change_pct": round(float(r[2]), 2),
+                        "volume": int(r[3] or 0)
+                    })
+            except Exception as _e_mov:
+                print(f"Error fetching market movers: {_e_mov}")
+            finally:
+                _c.close()
+
+            return {"gainers": gainers, "losers": losers}
 
         # ── ephemeris_range ──────────────────────────────────────────
         if ep == "ephemeris_range":
@@ -6791,6 +7284,416 @@ class Handler(http.server.BaseHTTPRequestHandler):
             end_dt = date.fromisoformat(end_str)
             data = build_ephemeris_range(start_dt, end_dt)
             return {"range": data}
+
+        # ══════════════════════════════════════════════════════════════
+        # V2 UNIFIED AUTONOMOUS BRAIN API (SINGLE SOURCE OF TRUTH)
+        # ══════════════════════════════════════════════════════════════
+        if ep == "v2/brain/opportunities":
+            from core.v2_unified_brain import V2UnifiedBrain
+            limit_val = int(p.get("limit", "18"))
+            limit_per_desk = int(p.get("limit_per_desk", "6"))
+            inv_t = p.get("horizon", p.get("type", "all"))
+            r_pref = p.get("risk", "balanced")
+            port_str = p.get("portfolio", "").strip()
+            open_port = [x.strip().upper() for x in port_str.split(",") if x.strip()] if port_str else []
+            cache_k = f"v2_brain_opps_v2_{limit_val}_{limit_per_desk}_{inv_t}_{r_pref}_{port_str}"
+            cached_opps = _ram_cache_get(cache_k, ttl_seconds=300.0)
+            if cached_opps:
+                return cached_opps
+            brain = V2UnifiedBrain()
+            out = brain.scan_live_opportunities(
+                limit=limit_val,
+                inv_type=inv_t,
+                risk_pref=r_pref,
+                open_portfolio_symbols=open_port,
+                limit_per_desk=limit_per_desk,
+            )
+            _ram_cache_set(cache_k, out)
+            return out
+
+        if ep == "v2/brain/dossier":
+            from core.v2_unified_brain import V2UnifiedBrain
+            sym = p.get("symbol", "").upper().strip()
+            if not sym:
+                return {"status": "error", "message": "Missing symbol parameter"}
+            hor = p.get("horizon", "").strip() or None
+            r_pref = p.get("risk", "balanced")
+            brain = V2UnifiedBrain()
+            return brain.build_full_dossier(symbol=sym, horizon=hor, risk_pref=r_pref)
+
+        if ep == "v2/brain/dossier_pdf":
+            from core.v2_unified_brain import V2UnifiedBrain
+            from core.v2_dossier_pdf import render_dossier_pdf_bytes
+            sym = p.get("symbol", "").upper().strip()
+            if not sym:
+                return {"status": "error", "message": "Missing symbol parameter"}
+            hor = p.get("horizon", "").strip() or None
+            r_pref = p.get("risk", "balanced")
+            brain = V2UnifiedBrain()
+            dossier = brain.build_full_dossier(symbol=sym, horizon=hor, risk_pref=r_pref)
+            if dossier.get("status") != "success":
+                return dossier
+            pdf_bytes = render_dossier_pdf_bytes(dossier)
+            return {"_pdf_bytes": pdf_bytes, "_filename": f"Institutional_Research_Dossier_{sym}.pdf"}
+
+        if ep == "v2/emails/preview":
+            from core.v2_email_engine import generate_all_7_v2_emails
+            all_emails = generate_all_7_v2_emails()
+            idx_param = p.get("id", "").strip()
+            if idx_param:
+                for em in all_emails:
+                    if em["id"].startswith(idx_param):
+                        return {"status": "success", "email": em}
+            return {"status": "success", "count": len(all_emails), "emails": [{"id": e["id"], "subject": e["subject"]} for e in all_emails]}
+
+        if ep == "v2/flows/sync":
+            from core.institutional_flows_fetcher import sync_all_official_flows
+            return sync_all_official_flows(DB_PATH)
+
+        if ep == "v2/advisor/portfolio_health":
+            from core.v2_wealth_advisor import build_portfolio_wealth_audit
+            r_prof = p.get("risk", "balanced")
+            cash_v = float(p.get("cash", 0) or 0)
+            gold_v = float(p.get("gold", 0) or 0)
+            return build_portfolio_wealth_audit(risk_profile=r_prof, cash_reserve_inr=cash_v, gold_allocation_inr=gold_v, db_path=DB_PATH)
+
+        if ep == "v2/brain/tail_hedge":
+            from core.v2_tail_hedge import evaluate_tail_hedge_shield
+            return evaluate_tail_hedge_shield(db_path=DB_PATH)
+
+        if ep == "v2/brain/bear_pod":
+            from core.v2_bear_pod import build_live_bear_pod_playbook
+            pv = float(p.get("portfolio_value", 100000.0) or 100000.0)
+            pb = float(p.get("beta", 1.0) or 1.0)
+            return build_live_bear_pod_playbook(portfolio_value_inr=pv, portfolio_beta=pb, db_path=DB_PATH)
+
+        if ep == "v2/alpha/sync":
+            from core.v2_free_alpha_feeds import sync_all_v2_free_alpha
+            from core.v2_concall_rag import sync_filings_guidance_intelligence
+            return {
+                "status": "success",
+                "phase1_free_alpha": sync_all_v2_free_alpha(DB_PATH),
+                "phase5_filings_rag": sync_filings_guidance_intelligence(DB_PATH),
+            }
+
+        if ep == "v2/risk/kill_switch":
+            from core.v2_hrp_optimizer import load_user_risk_settings
+            conn_ks = _db()
+            try:
+                cur = load_user_risk_settings(conn_ks)
+                req_state = p.get("enabled", "").strip().lower()
+                if req_state in ("1", "true", "on"):
+                    new_ks = 1
+                elif req_state in ("0", "false", "off"):
+                    new_ks = 0
+                else:
+                    new_ks = 0 if cur.get("kill_switch") else 1
+                row_id = conn_ks.execute("SELECT id FROM risk_settings ORDER BY id DESC LIMIT 1").fetchone()
+                if row_id:
+                    conn_ks.execute("UPDATE risk_settings SET kill_switch = ? WHERE id = ?", (new_ks, row_id[0]))
+                else:
+                    conn_ks.execute(
+                        "INSERT INTO risk_settings (capital, max_risk_pct, max_positions, daily_loss_limit, max_sector_pct, kill_switch) VALUES (100000, 1.5, 7, 3.0, 30.0, ?)",
+                        (new_ks,),
+                    )
+                conn_ks.commit()
+                # Clear V2 opportunities RAM cache so kill-switch applies immediately across the platform
+                try:
+                    for ck in list(_RAM_CACHE.keys()):
+                        if "v2_brain_opps" in ck:
+                            _RAM_CACHE.pop(ck, None)
+                except Exception:
+                    pass
+                updated = load_user_risk_settings(conn_ks)
+                return {"status": "success", "kill_switch": bool(new_ks), "user_risk_settings": updated}
+            finally:
+                conn_ks.close()
+
+        if ep == "v2/market_context":
+            cached = _ram_cache_get("v2_market_context", ttl_seconds=120.0)
+            if cached and p.get("refresh") != "1":
+                return cached
+
+            indian_spec = [
+                ("Nifty 50", "^NSEI", "NIFTY50", "NSE"),
+                ("Bank Nifty", "^NSEBANK", "BANKNIFTY", "NSE"),
+                ("Nifty IT", "^CNXIT", "NIFTYIT", "NSE"),
+                ("Nifty Pharma", "^CNXPHARMA", "NIFTYPHARMA", "NSE"),
+                ("Nifty Auto", "^CNXAUTO", "NIFTYAUTO", "NSE"),
+                ("Nifty Metal", "^CNXMETAL", "NIFTYMETAL", "NSE"),
+            ]
+            global_spec = [
+                ("S&P 500", "^GSPC", None, "US"),
+                ("Nasdaq 100", "^NDX", None, "US"),
+                ("Crude Oil (WTI)", "CL=F", "CRUDEOIL", "USD/bbl"),
+                ("Gold (COMEX)", "GC=F", "GOLD", "USD/oz"),
+                ("US 10Y Yield", "^TNX", None, "%"),
+                ("USD / INR", "INR=X", None, "₹"),
+            ]
+            all_tickers = [x[1] for x in indian_spec + global_spec]
+            yf_quotes: Dict[str, tuple] = {}
+            try:
+                import yfinance as yf
+                df_mc = yf.download(all_tickers, period="7d", interval="1d", progress=False, threads=True)
+                closes = df_mc["Close"] if "Close" in df_mc else df_mc
+                for tk in all_tickers:
+                    try:
+                        ser = closes[tk].dropna()
+                        if len(ser) >= 2:
+                            ltp_v = float(ser.iloc[-1])
+                            prev_v = float(ser.iloc[-2])
+                            chg_v = ((ltp_v - prev_v) / prev_v * 100.0) if prev_v else 0.0
+                            yf_quotes[tk] = (round(ltp_v, 2), round(chg_v, 2), str(ser.index[-1])[:10])
+                        elif len(ser) == 1:
+                            yf_quotes[tk] = (round(float(ser.iloc[-1]), 2), 0.0, str(ser.index[-1])[:10])
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            # DB fallback helper for Indian / commodity symbols if Yahoo misses any
+            conn_mc = _db()
+            try:
+                def _db_quote(db_sym: Optional[str]):
+                    if not db_sym:
+                        return None
+                    rows = conn_mc.execute(
+                        "SELECT trade_date, close FROM daily_prices WHERE symbol = ? AND close IS NOT NULL ORDER BY trade_date DESC LIMIT 2",
+                        (db_sym,),
+                    ).fetchall()
+                    if not rows:
+                        return None
+                    ltp_v = float(rows[0][1])
+                    prev_v = float(rows[1][1]) if len(rows) >= 2 else ltp_v
+                    chg_v = ((ltp_v - prev_v) / prev_v * 100.0) if prev_v else 0.0
+                    return (round(ltp_v, 2), round(chg_v, 2), str(rows[0][0])[:10])
+
+                indian_out = []
+                for label, tk, db_sym, unit in indian_spec:
+                    q = yf_quotes.get(tk) or _db_quote(db_sym)
+                    if q:
+                        indian_out.append({"name": label, "ltp": q[0], "chgPct": q[1], "unit": unit, "date": q[2]})
+
+                global_out = []
+                for label, tk, db_sym, unit in global_spec:
+                    q = yf_quotes.get(tk) or _db_quote(db_sym)
+                    if q:
+                        global_out.append({"name": label, "ltp": q[0], "chgPct": q[1], "unit": unit, "date": q[2]})
+
+                # Phase 1 + Phase 4 V2.6 Telemetry: Live Continuous HMM Regime & Global Credit Contagion
+                from core.v2_hrp_optimizer import evaluate_continuous_hmm_regime
+                n_rows_mc = conn_mc.execute(
+                    "SELECT close FROM daily_prices WHERE symbol = 'NIFTY50' AND close IS NOT NULL ORDER BY trade_date DESC LIMIT 30"
+                ).fetchall()
+                v_row_mc = conn_mc.execute(
+                    "SELECT close FROM daily_prices WHERE symbol = 'INDIAVIX' AND close IS NOT NULL ORDER BY trade_date DESC LIMIT 1"
+                ).fetchone()
+                hmm_reg_mc = evaluate_continuous_hmm_regime(
+                    [float(r[0]) for r in reversed(n_rows_mc)],
+                    float(v_row_mc[0]) if v_row_mc else 16.0,
+                )
+                credit_barometers = {}
+                try:
+                    for sid in ("US_HY_CREDIT_HEALTH", "COPPER_GOLD_RATIO", "USDJPY", "HSI", "US_IGV"):
+                        cr_row = conn_mc.execute(
+                            "SELECT trade_date, value, chg_5d FROM global_credit_macro WHERE series_id = ? ORDER BY trade_date DESC LIMIT 1",
+                            (sid,),
+                        ).fetchone()
+                        if cr_row:
+                            credit_barometers[sid] = {"date": cr_row[0], "value": round(float(cr_row[1]), 2), "chg_5d_pct": round(float(cr_row[2] or 0.0), 2)}
+                except Exception:
+                    pass
+                ann_cnt = 0
+                try:
+                    ann_cnt = int(conn_mc.execute("SELECT COUNT(*) FROM nse_corp_announcements").fetchone()[0] or 0)
+                except Exception:
+                    pass
+            finally:
+                conn_mc.close()
+
+            payload = {
+                "status": "success",
+                "engine_version": "V2_UNIFIED_BRAIN_2.6",
+                "updated_at": datetime.now().strftime("%I:%M %p IST"),
+                "as_of_date": date.today().isoformat(),
+                "indian": indian_out,
+                "global": global_out,
+                "hmm_regime": hmm_reg_mc,
+                "global_credit": credit_barometers,
+                "nse_catalysts_count": ann_cnt,
+            }
+            _ram_cache_set("v2_market_context", payload)
+            return payload
+
+        if ep == "v2/brain/evaluate":
+            from core.v2_unified_brain import V2UnifiedBrain
+            sym = p.get("symbol", "").upper().strip()
+            if not sym:
+                return {"status": "error", "message": "Missing symbol parameter"}
+            as_of = p.get("date", "").strip() or None
+            inv_t = p.get("type", "swing")
+            r_pref = p.get("risk", "balanced")
+            port_str = p.get("portfolio", "").strip()
+            open_port = [x.strip().upper() for x in port_str.split(",") if x.strip()] if port_str else []
+            brain = V2UnifiedBrain()
+            verdict = brain.evaluate_symbol_live(
+                symbol=sym,
+                as_of_date=as_of,
+                open_portfolio_symbols=open_port,
+                inv_type=inv_t,
+                risk_pref=r_pref,
+            )
+            return {"status": "success", "engine": "V2_UNIFIED_BRAIN", "verdict": verdict}
+
+        if ep == "v2/brain/backtest":
+            from core.v2_unified_brain import V2UnifiedBrain
+            sym_filter  = p.get("symbol", "").upper().strip() or None
+            if sym_filter in ("ALL", "NIFTY500", "ALL EQUITIES"):
+                sym_filter = None
+            start_str   = p.get("start_date", "2024-01-01")
+            end_str     = p.get("end_date", today.isoformat())
+            inv_type_bt = p.get("type", "swing")
+            risk_pref   = p.get("risk", "balanced")
+            capital_val = float(p.get("capital", 100000.0))
+            slip_bps    = float(p.get("slippage_bps", 10.0))
+            use_ml_flag = p.get("use_ml_meta", "0").strip().lower() in ("1", "true", "yes")
+            sweep_flag  = p.get("liquid_sweep", "1").strip().lower() not in ("0", "false", "no")
+            bear_flag   = p.get("bear_pod", "0").strip().lower() in ("1", "true", "yes")
+
+            brain = V2UnifiedBrain()
+            res = brain.run_backtest(
+                symbol=sym_filter,
+                inv_type=inv_type_bt,
+                risk_pref=risk_pref,
+                initial_capital=capital_val,
+                start_date=start_str,
+                end_date=end_str,
+                slippage_bps=slip_bps,
+                use_ml_meta=use_ml_flag,
+                enable_liquid_sweep=sweep_flag,
+                enable_bear_pod=bear_flag,
+            )
+            if "error" in res:
+                return {"status": "error", "message": res["error"]}
+
+            eq_curve = res.get("equity_curve", [])
+            if len(eq_curve) > 140:
+                step = len(eq_curve) / 140.0
+                sampled = [eq_curve[int(i * step)] for i in range(140)]
+                if eq_curve[-1] not in sampled:
+                    sampled.append(eq_curve[-1])
+                res["equity_curve"] = sampled
+
+            return {"status": "success", **res}
+
+        if ep == "v2/brain/candles":
+            sym = p.get("symbol", "").upper().strip()
+            s_dt = p.get("start_date", "2024-01-01")
+            e_dt = p.get("end_date", today.isoformat())
+            if not sym:
+                return {"status": "error", "message": "Missing symbol"}
+            _c = _open_sqlite_connection()
+            rows = _c.execute(
+                """
+                SELECT trade_date, open, high, low, close, volume, deliverable_pct
+                FROM daily_prices
+                WHERE symbol = ? AND trade_date >= ? AND trade_date <= ? AND close IS NOT NULL
+                ORDER BY trade_date ASC
+                """,
+                (sym, s_dt, e_dt),
+            ).fetchall()
+            _c.close()
+            candles = [
+                {
+                    "date": r[0],
+                    "open": float(r[1] or r[4]),
+                    "high": float(r[2] or r[4]),
+                    "low": float(r[3] or r[4]),
+                    "close": float(r[4]),
+                    "volume": float(r[5] or 0.0),
+                    "deliv_pct": float(r[6] or 50.0),
+                }
+                for r in rows
+            ]
+            return {"status": "success", "symbol": sym, "candles": candles}
+
+        # ══════════════════════════════════════════════════════════════
+        # V2 REBIRTH: TIME-MACHINE SIMULATION FAST JSON API
+        # ══════════════════════════════════════════════════════════════
+        if ep == "simulation/run":
+            from core.time_machine_simulator import simulate_time_machine_portfolio
+            sym_filter  = p.get("symbol", "").upper().strip() or None
+            if sym_filter == "ALL" or sym_filter == "NIFTY500":
+                sym_filter = None
+            start_str   = p.get("start_date", "2024-01-01")
+            end_str     = p.get("end_date", today.isoformat())
+            inv_type_bt = p.get("type", "swing")
+            risk_pref   = p.get("risk", "balanced")
+            capital_val = float(p.get("capital", 100000.0))
+
+            sim_res = simulate_time_machine_portfolio(
+                symbol=sym_filter,
+                inv_type=inv_type_bt,
+                risk_pref=risk_pref,
+                initial_capital=capital_val,
+                start_date=start_str,
+                end_date=end_str
+            )
+
+            if "error" in sim_res:
+                return {"status": "error", "message": sim_res["error"]}
+
+            # Prepare lightweight serialized payload for V2 Trade Simulation Studio
+            closed_trades = sim_res.get("closed_trades", [])
+            open_trades = sim_res.get("open_positions", [])
+            total_trades_count = int(sim_res.get("total_trades", len(closed_trades)))
+            wins_count = int(sim_res.get("wins", len([t for t in closed_trades if (t.get("pnl_pct", 0) or 0) > 0])))
+            losses_count = int(sim_res.get("losses", total_trades_count - wins_count))
+            win_rate_val = float(sim_res.get("win_rate", (wins_count / total_trades_count * 100) if total_trades_count else 0.0))
+            final_eq_val = float(sim_res.get("final_equity", sim_res.get("final_portfolio_val", capital_val)))
+            avg_bars = (sum(t.get("days_held", 0) for t in closed_trades) / len(closed_trades)) if closed_trades else 0.0
+
+            metrics = {
+                "symbol": sim_res.get("symbol", sym_filter or "PORTFOLIO"),
+                "investment_type": sim_res.get("inv_type", inv_type_bt),
+                "risk_preference": sim_res.get("risk_pref", risk_pref),
+                "initial_capital": float(sim_res.get("initial_capital", capital_val)),
+                "final_portfolio_val": round(final_eq_val, 2),
+                "total_return_pct": round(float(sim_res.get("total_return_pct", 0.0)), 2),
+                "cagr_pct": round(float(sim_res.get("cagr", 0.0)), 2),
+                "win_rate_pct": round(win_rate_val, 1),
+                "total_trades": total_trades_count,
+                "winning_trades": wins_count,
+                "losing_trades": losses_count,
+                "profit_factor": round(float(sim_res.get("profit_factor", 0.0)), 2),
+                "sharpe_ratio": round(float(sim_res.get("sharpe_ratio", 0.0)), 2),
+                "max_drawdown_pct": round(float(sim_res.get("max_drawdown_pct", 0.0)), 2),
+                "benchmark_return_pct": round(float(sim_res.get("benchmark_return_pct", 0.0)), 2),
+                "alpha_vs_benchmark_pct": round(float(sim_res.get("alpha_vs_benchmark_pct", 0.0)), 2),
+                "avg_win_pct": round(float(sim_res.get("avg_win_pct", 0.0)), 2),
+                "avg_loss_pct": round(float(sim_res.get("avg_loss_pct", 0.0)), 2),
+                "avg_bars_held": round(avg_bars, 1)
+            }
+
+            eq_curve = sim_res.get("equity_curve", [])
+            # Downsample equity curve to max 120 points if very large for smooth rendering
+            if len(eq_curve) > 120:
+                step = len(eq_curve) / 120.0
+                sampled_eq = [eq_curve[int(i * step)] for i in range(120)]
+                if eq_curve[-1] not in sampled_eq:
+                    sampled_eq.append(eq_curve[-1])
+                eq_curve = sampled_eq
+
+            closed_trades = sim_res.get("closed_trades", [])
+            open_trades = sim_res.get("open_positions", [])
+
+            return {
+                "status": "success",
+                "metrics": metrics,
+                "equity_curve": eq_curve,
+                "closed_trades": closed_trades,
+                "open_trades": open_trades
+            }
 
         # ══════════════════════════════════════════════════════════════
         # BACKTEST EXCEL EXPORT

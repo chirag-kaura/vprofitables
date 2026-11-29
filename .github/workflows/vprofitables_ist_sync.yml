@@ -1,0 +1,114 @@
+name: Vprofitables V2-Hyper IST Cloud Ingestion & Space Keep-Alive
+
+on:
+  schedule:
+    # 08:45 IST (03:15 UTC) — Pre-Open: News + US Overnight Macro + Official Flows + Lakehouse + V-Tensor
+    - cron: '15 3 * * *'
+    # 15:45 IST (10:15 UTC) — Post-Close: Daily Prices + Bulk Deals + Official Flows + Lakehouse + V-Tensor
+    - cron: '15 10 * * *'
+    # 21:00 IST (15:30 UTC) — Nightly: Full 5-Stage Institutional Rebuild
+    - cron: '30 15 * * *'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Ingestion mode to run'
+        required: true
+        default: 'fast'
+        type: choice
+        options:
+          - fast
+          - preopen
+          - postclose
+          - nightly
+          - keepalive_only
+
+concurrency:
+  group: vprofitables-v2-hyper-ist-sync
+  cancel-in-progress: false
+
+jobs:
+  ingest-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TZ: Asia/Kolkata
+      PYTHONUTF8: '1'
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
+      HF_SPACE_URL: ${{ secrets.HF_SPACE_URL }}
+      HF_SYNC_SECRET: ${{ secrets.HF_SYNC_SECRET }}
+
+    steps:
+      - name: Checkout Vprofitables Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (with pip cache)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: |
+            deploy/cloud/requirements-cloud.txt
+            deploy/hf_space/requirements-hf.txt
+
+      - name: Install V-Hyper & HuggingFace Sync Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r deploy/cloud/requirements-cloud.txt huggingface_hub
+
+      - name: Determine Scheduled IST Run Mode
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run_mode=${{ github.event.inputs.mode }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "15 3 * * *" ]; then
+            echo "run_mode=preopen" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "15 10 * * *" ]; then
+            echo "run_mode=postclose" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_mode=nightly" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pull Latest Lakehouse & SQLite DB from Private HuggingFace Dataset
+        if: steps.mode.outputs.run_mode != 'keepalive_only'
+        run: |
+          python -X utf8 deploy/hf_space/sync_hf_lakehouse.py --pull --include-sqlite
+
+      - name: Run Vprofitables V2-Hyper Orchestrator (${{ steps.mode.outputs.run_mode }})
+        if: steps.mode.outputs.run_mode != 'keepalive_only'
+        run: |
+          MODE="${{ steps.mode.outputs.run_mode }}"
+          if [ "$MODE" = "preopen" ]; then
+            python -X utf8 update_all.py --preopen
+          elif [ "$MODE" = "postclose" ]; then
+            python -X utf8 update_all.py --postclose
+          elif [ "$MODE" = "fast" ]; then
+            python -X utf8 update_all.py --fast
+          else
+            python -X utf8 update_all.py
+          fi
+
+      - name: Push Updated Silver Parquet, Gold V-Tensor & DB to Private HF Dataset
+        if: steps.mode.outputs.run_mode != 'keepalive_only'
+        run: |
+          if [ "${{ steps.mode.outputs.run_mode }}" = "nightly" ] || [ "${{ steps.mode.outputs.run_mode }}" = "postclose" ]; then
+            python -X utf8 deploy/hf_space/sync_hf_lakehouse.py --push --include-sqlite --notify-space
+          else
+            python -X utf8 deploy/hf_space/sync_hf_lakehouse.py --push --notify-space
+          fi
+
+      - name: Keep-Alive Ping Only (Manual)
+        if: steps.mode.outputs.run_mode == 'keepalive_only'
+        run: |
+          python -X utf8 deploy/hf_space/sync_hf_lakehouse.py --notify-space
+
+      - name: Upload Ingestion Report Artifact
+        if: always() && hashFiles('logs/nightly_9pm_report.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: vprofitables-sync-report-${{ steps.mode.outputs.run_mode }}
+          path: |
+            logs/nightly_9pm_report.json
+            logs/nightly_9pm_latest.log
+          retention-days: 7

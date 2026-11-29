@@ -42,6 +42,8 @@ _fetch_yahoo_fn         = _se._fetch_yahoo
 _fetch_google_fn        = _se._fetch_google
 _fetch_yahoo_async_fn   = _se._fetch_yahoo_async
 _fetch_google_async_fn  = _se._fetch_google_async
+_fetch_rss_async_fn     = getattr(_se, "_fetch_indian_market_rss_async", None)
+_fetch_macro_async_fn   = getattr(_se, "_fetch_global_macro_rss_async", None)
 _make_hl_fn             = _se._make_hl
 _save_headlines_fn      = _sdb.save_headlines
 _save_headlines_batch_fn = _sdb.save_headlines_batch
@@ -415,17 +417,30 @@ def bulk_fetch_all(delay_secs=2.0, max_per_symbol=20, verbose=True, force_all=Fa
                 
             async with sem:
                 t0_sym = time.time()
-                yahoo_task = _fetch_yahoo_async(client, yf_sym, n=max_per_symbol)
+                # 1. Google News RSS
                 google_task = _fetch_google_async(client, name, sym, itype, n=max_per_symbol, days=search_days)
-                yh_list, gh_list = await asyncio.gather(yahoo_task, google_task)
+                
+                # 2. Direct Indian Financial RSS (ET, Mint, Moneycontrol, BS)
+                rss_task = _fetch_rss_async_fn(client, name, sym, n=max_per_symbol) if _fetch_rss_async_fn else None
+                
+                # 3. Global Macro RSS (CNBC, MarketWatch, Investing.com) - strictly for Indices/Commodities
+                macro_task = _fetch_macro_async_fn(client, sym, itype=itype, n=max_per_symbol) if (_fetch_macro_async_fn and itype in ("INDEX", "COMMODITY")) else None
+
+                tasks = [google_task]
+                if rss_task: tasks.append(rss_task)
+                if macro_task: tasks.append(macro_task)
+
+                fetch_res = await asyncio.gather(*tasks, return_exceptions=True)
                 
             dur_fetch = time.time() - t0_sym
             
             raw_headlines = []
-            if yh_list:
-                for h in yh_list: raw_headlines.append((h, "Yahoo"))
-            if gh_list:
-                for h in gh_list: raw_headlines.append((h, "Google"))
+            if len(fetch_res) > 0 and isinstance(fetch_res[0], list):
+                for h in fetch_res[0]: raw_headlines.append((h, "Google"))
+            if len(fetch_res) > 1 and isinstance(fetch_res[1], list):
+                for h in fetch_res[1]: raw_headlines.append((h, "IndianRSS"))
+            if len(fetch_res) > 2 and isinstance(fetch_res[2], list):
+                for h in fetch_res[2]: raw_headlines.append((h, "GlobalMacro"))
                 
             sym_fetched = len(raw_headlines)
             sym_rejected = 0
@@ -457,27 +472,32 @@ def bulk_fetch_all(delay_secs=2.0, max_per_symbol=20, verbose=True, force_all=Fa
                         
                 hh = _hash_fn(h["title"])
                 sh = _sdb_ref._skeleton_hash(h["title"])
-                if hh in existing_hashes:
+                
+                # Check duplicate per symbol (so broad market/sector news can legitimately tag multiple affected instruments)
+                sym_hh = f"{sym}:{hh}"
+                sym_sh = f"{sym}:{sh}"
+                if sym_hh in existing_hashes or hh in existing_hashes:
                     sym_rejected += 1
                     continue
-                if sh in existing_skeletons:
+                if sym_sh in existing_skeletons:
                     sym_rejected += 1
                     continue
-                title_key = h["title"].lower().strip()[:80]
+                
+                title_key = f"{sym}:{h['title'].lower().strip()[:80]}"
                 if title_key in seen_titles:
                     sym_rejected += 1
                     continue
                     
                 # Near-duplicate check within ±1 day window
-                if _is_near_duplicate(h["title"], sym, h.get("published"), db_conn, sym_kept_titles, threshold=0.60):
+                if _is_near_duplicate(h["title"], sym, h.get("published"), db_conn, sym_kept_titles, threshold=0.65):
                     sym_rejected += 1
                     if verbose:
                         print(f"    [DEDUP] Skipped near-duplicate headline: '{h['title']}' (vs similar in ±1d window)", flush=True)
                     continue
                     
                 seen_titles.add(title_key)
-                existing_hashes.add(hh)
-                existing_skeletons.add(sh)
+                existing_hashes.add(sym_hh)
+                existing_skeletons.add(sym_sh)
                 sym_kept_titles.append((h["title"], h.get("published")))
                 
                 h_to_save = h.copy()

@@ -1,0 +1,11 @@
+[Unit]
+Description=Vprofitables V2-Hyper 15:45 IST Post-Close Ingestion (Prices, Deals, Official Flows, Alpha, Lakehouse, V-Tensor)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+ExecStart=/usr/bin/docker exec vprofitables-vhyper-5050 python -X utf8 update_all.py --postclose
+StandardOutput=journal
+StandardError=journal

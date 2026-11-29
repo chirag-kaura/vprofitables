@@ -35,6 +35,85 @@ PATTERNS = {
     "ROUTINE_COMPLIANCE": re.compile(r'\b(newspaper publication|trading window|loss of share certificates|loss of share|investor presentation)\b', re.IGNORECASE)
 }
 
+# Accurate Entity Resolution Rules
+ENTITY_ALIASES = [
+    (re.compile(r'\b(infosys|infy)\b', re.I), 'INFY'),
+    (re.compile(r'\b(tata consultancy|tcs)\b', re.I), 'TCS'),
+    (re.compile(r'\b(tech mahindra|techm)\b', re.I), 'TECHM'),
+    (re.compile(r'\b(wipro)\b', re.I), 'WIPRO'),
+    (re.compile(r'\b(hcltech|hcl tech)\b', re.I), 'HCLTECH'),
+    (re.compile(r'\b(reliance|jio|ril)\b', re.I), 'RELIANCE'),
+    (re.compile(r'\b(hdfc bank|hdfc)\b', re.I), 'HDFCBANK'),
+    (re.compile(r'\b(icici bank|icici)\b', re.I), 'ICICIBANK'),
+    (re.compile(r'\b(state bank|sbi)\b', re.I), 'SBIN'),
+    (re.compile(r'\b(bajaj finance|bajfinance)\b', re.I), 'BAJFINANCE'),
+    (re.compile(r'\b(bajaj auto)\b', re.I), 'BAJAJ-AUTO'),
+    (re.compile(r'\b(tata motors|tatamotors)\b', re.I), 'TATAMOTORS'),
+    (re.compile(r'\b(tata steel|tatasteel)\b', re.I), 'TATASTEEL'),
+    (re.compile(r'\b(maruti)\b', re.I), 'MARUTI'),
+    (re.compile(r'\b(titan)\b', re.I), 'TITAN'),
+    (re.compile(r'\b(asian paints|asianpaint)\b', re.I), 'ASIANPAINT'),
+    (re.compile(r'\b(sun pharma|sunpharma)\b', re.I), 'SUNPHARMA'),
+    (re.compile(r'\b(apollo hospital|apollohosp)\b', re.I), 'APOLLOHOSP'),
+    (re.compile(r'\b(crude oil|brent|wti)\b', re.I), 'CRUDEOIL'),
+    (re.compile(r'\b(gold)\b', re.I), 'GOLD'),
+    (re.compile(r'\b(silver)\b', re.I), 'SILVER'),
+    (re.compile(r'\b(natural gas)\b', re.I), 'NATURALGAS'),
+    (re.compile(r'\b(copper)\b', re.I), 'COPPER'),
+    (re.compile(r'\b(bank nifty|banknifty)\b', re.I), 'BANKNIFTY'),
+    (re.compile(r'\b(nifty 50|nifty50|nifty|sensex|dalal street|bse|nse|wall st|fii|dii|rbi)\b', re.I), 'NIFTY50'),
+]
+
+_INSTRUMENT_MAP_CACHE = None
+
+def get_instrument_map(conn: sqlite3.Connection) -> Dict[str, str]:
+    global _INSTRUMENT_MAP_CACHE
+    if _INSTRUMENT_MAP_CACHE is not None:
+        return _INSTRUMENT_MAP_CACHE
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT symbol, name FROM instruments")
+        _INSTRUMENT_MAP_CACHE = dict(cur.fetchall())
+    except Exception:
+        _INSTRUMENT_MAP_CACHE = {}
+    return _INSTRUMENT_MAP_CACHE
+
+def resolve_news_symbol(conn: sqlite3.Connection, original_sym: str, title: str, snippet: str = "") -> str:
+    """
+    Intelligently audits news headlines to bind them to the TRUE corporate underlying.
+    Prevents generic feed cross-pollution where a Bajaj Finance or Infosys story was tagged as TECHM.
+    """
+    text = f"{title} {snippet}"
+    inst_map = get_instrument_map(conn)
+    
+    # Check if the title explicitly mentions the original symbol or its legal company name
+    orig_name = inst_map.get(original_sym, '')
+    orig_clean = re.sub(r'\b(ltd|limited|india|corp|corporation)\b', '', orig_name, flags=re.I).strip()
+    if re.search(r'\b' + re.escape(original_sym) + r'\b', text, re.I):
+        return original_sym
+    if len(orig_clean) >= 4 and re.search(r'\b' + re.escape(orig_clean) + r'\b', text, re.I):
+        return original_sym
+
+    # If original symbol is NOT present in text, scan known aliases first
+    for pat, sym in ENTITY_ALIASES:
+        if pat.search(text):
+            return sym
+
+    # Scan for other active instruments in database
+    for sym, name in inst_map.items():
+        if re.search(r'\b' + re.escape(sym) + r'\b', text, re.I):
+            return sym
+        clean = re.sub(r'\b(ltd|limited|india|corp|corporation)\b', '', name, flags=re.I).strip()
+        if len(clean) >= 5 and clean.lower() not in ('india', 'bank', 'finance', 'industries', 'holding'):
+            if re.search(r'\b' + re.escape(clean) + r'\b', text, re.I):
+                return sym
+
+    # If it is a broad market, macro, or economic headline, categorize under NIFTY50
+    if re.search(r'\b(market|markets|stocks|shares|equities|economy|inflation|fed)\b', text, re.I):
+        return 'NIFTY50'
+
+    return original_sym
+
 def classify_event_materiality(title: str, snippet: str = "") -> Dict[str, Any]:
     """
     Classifies a news title/snippet into an institutional materiality tier and event category.
@@ -208,9 +287,13 @@ def enrich_news_feed(conn: sqlite3.Connection, news_rows: List[Dict[str, Any]]) 
     vol_cache: Dict[str, float] = {}
 
     for item in news_rows:
-        sym = item.get("symbol", "")
+        orig_sym = item.get("symbol", "")
         title = item.get("title", "")
         snippet = item.get("snippet", "")
+        
+        # Resolve true symbol by auditing the headline text
+        sym = resolve_news_symbol(conn, orig_sym, title, snippet)
+        
         raw_sc = item.get("score")
         try:
             score = float(raw_sc) if raw_sc is not None else 0.0
@@ -244,6 +327,7 @@ def enrich_news_feed(conn: sqlite3.Connection, news_rows: List[Dict[str, Any]]) 
         narrative = synthesize_institutional_narrative(sym, title, snippet, mat["category"], score, vol_ratio)
 
         enriched_item = dict(item)
+        enriched_item["symbol"] = sym
         enriched_item["score"] = score
         enriched_item["tier"] = mat["tier"]
         enriched_item["event_category"] = mat["category"]

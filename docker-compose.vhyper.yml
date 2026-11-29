@@ -1,0 +1,26 @@
+# V-Hyper Core Infrastructure (Hardware-Matched for 16 GB Windows 11 Laptop)
+# Total RAM cap: <= 320 MB (Valkey/Redis 7 + NATS JetStream)
+services:
+  valkey:
+    image: valkey/valkey:7.2-alpine
+    container_name: vprofitables-valkey
+    command: valkey-server --maxmemory 192mb --maxmemory-policy allkeys-lru --save "" --appendonly no
+    ports:
+      - "6379:6379"
+    mem_limit: 256m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  nats:
+    image: nats:2.10-alpine
+    container_name: vprofitables-nats
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    mem_limit: 64m
+    restart: unless-stopped

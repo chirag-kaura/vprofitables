@@ -977,6 +977,38 @@ def run_eod_update(verbose: bool = True):
         deals_saved = _auto_fetch()
         if verbose:
             print(f"  [SCHED] Bulk/Block deals: {deals_saved} new records (incl. backfill)")
+        
+        # Post-process institutional smart deals: filter wash trades, tier weights, ICI index
+        try:
+            from core.smart_money_deals import process_smart_money_deals
+            smart_processed = process_smart_money_deals(days_back=14)
+            if verbose:
+                print(f"  [SCHED] Smart Money Deals processed: {smart_processed} institutional profiles updated")
+        except Exception as _smd_err:
+            if verbose:
+                print(f"  [SCHED] Smart money deals processing error: {_smd_err}")
+
+        # Trigger event-driven drip alerts for symbols staged in active trackers
+        try:
+            import sqlite3
+            from core.tracker import handle_bulk_deals_drip
+            db_conn = sqlite3.connect("market_data_v2.db")
+            db_conn.row_factory = sqlite3.Row
+            today_str = date.today().isoformat()
+            recent_deals = db_conn.execute("""
+                SELECT symbol, deal_date, client_name, deal_type, quantity, price, deal_type as deal_kind
+                FROM bulk_block_deals
+                WHERE deal_date >= date('now', '-2 days')
+            """).fetchall()
+            if recent_deals:
+                dispatched_drips = handle_bulk_deals_drip([dict(r) for r in recent_deals], conn=db_conn)
+                if verbose and dispatched_drips:
+                    print(f"  [SCHED] Dispatched {len(dispatched_drips)} institutional deal drip alerts")
+            db_conn.close()
+        except Exception as _drip_err:
+            if verbose:
+                print(f"  [SCHED] Bulk deal drip dispatch error: {_drip_err}")
+
         # Always recompute volume anomalies for updated symbols
         for sym in list(prices.keys())[:20]:
             try: _cva(sym)
@@ -1459,7 +1491,9 @@ class MarketScheduler:
         try:
             print(f"  [SCHED] Daily news fetch starting — {ist_now().strftime('%Y-%m-%d %H:%M IST')}", flush=True)
             import importlib.util as _ilu_n, os as _os_n
-            _bn_path = _os_n.path.join(_os_n.path.dirname(__file__), "bulk_news_fetch.py")
+            _bn_path = _os_n.path.abspath(_os_n.path.join(_os_n.path.dirname(__file__), "..", "bulk_news_fetch.py"))
+            if not _os_n.path.exists(_bn_path):
+                _bn_path = _os_n.path.join(_os_n.path.dirname(__file__), "bulk_news_fetch.py")
             if _os_n.path.exists(_bn_path):
                 _bn_spec = _ilu_n.spec_from_file_location("bulk_news_fetch", _bn_path)
                 _bn_mod  = _ilu_n.module_from_spec(_bn_spec)
@@ -1488,6 +1522,34 @@ class MarketScheduler:
         finally:
             self._status["running"] = False
 
+    def _run_v2_alpha_and_flows_sync(self, tag: str = "SCHEDULED"):
+        """Automatic daily sync of Official NSE FII/DII, NSDL FPI, NSE Insider PIT, Announcements, Global Credit & Filings RAG."""
+        if self._status.get("v2_alpha_running"):
+            return
+        self._status["v2_alpha_running"] = True
+        t0 = time.time()
+        try:
+            from core.institutional_flows_fetcher import sync_all_official_flows
+            from core.v2_free_alpha_feeds import sync_all_v2_free_alpha
+            from core.v2_concall_rag import sync_filings_guidance_intelligence
+            flows_res = sync_all_official_flows(DB_PATH)
+            alpha_res = sync_all_v2_free_alpha(DB_PATH)
+            rag_res = sync_filings_guidance_intelligence(DB_PATH)
+            dur = round(time.time() - t0, 1)
+            self._status["last_v2_alpha_sync"] = ist_now().isoformat()
+            print(f"  [SCHED] V2.6 Alpha & Official Flows Sync ({tag}) done in {dur}s", flush=True)
+            _log_scheduler_run(
+                f"V2_ALPHA_FLOWS_{tag}",
+                ok=1,
+                err=0,
+                duration_s=dur,
+                notes=f"flows={bool(flows_res)} alpha={bool(alpha_res)} rag={rag_res.get('total_rag_extractions', 0)}",
+            )
+        except Exception as e:
+            print(f"  [SCHED] V2.6 Alpha & Flows sync error ({tag}): {e}", flush=True)
+        finally:
+            self._status["v2_alpha_running"] = False
+
     def _loop(self):
         """Main scheduler loop — checks every minute"""
         while not self._stop.is_set():
@@ -1499,11 +1561,29 @@ class MarketScheduler:
                 threading.Thread(target=self._run_news_fetch,
                                  daemon=True, name="DailyNewsFetch").start()
 
+            # ── V2.6 Pre-Open Free Alpha & Official Flows Sync: 08:45 IST ──
+            if (now.hour == 8 and now.minute == 45 and now.second < 60):
+                threading.Thread(
+                    target=self._run_v2_alpha_and_flows_sync,
+                    args=("PRE_OPEN_0845",),
+                    daemon=True,
+                    name="V2AlphaSyncPreOpen",
+                ).start()
+
             # EOD run: 15:35 IST on market days only (prices + bulk deals + quant)
             if (is_market_day() and
                 now.hour == 15 and now.minute == 35 and now.second < 60):
                 self._status["next_run"] = None
                 self._run_update("EOD_UPDATE")
+
+            # ── V2.6 Post-Close Official Flows & Free Alpha Sync: 15:45 IST ──
+            if (now.hour == 15 and now.minute == 45 and now.second < 60):
+                threading.Thread(
+                    target=self._run_v2_alpha_and_flows_sync,
+                    args=("POST_CLOSE_1545",),
+                    daemon=True,
+                    name="V2AlphaSyncPostClose",
+                ).start()
 
             # RAG nightly ingest: 22:00 IST every day (free local LLM pipeline)
             # Fetches earnings transcripts, analyst reports, EPS data and embeds
